@@ -1948,6 +1948,12 @@ pub trait PlatformAtlas {
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
 
+    /// Removes every tile if the textures hold more than `bytes`; true if it did.
+    /// A platform that can't release keeps them.
+    fn release_above(&self, _bytes: u64) -> bool {
+        false
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false

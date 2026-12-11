@@ -139,6 +139,31 @@ impl PlatformAtlas for MetalAtlas {
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
+
+    // Counts pixel bytes, not Metal's allocated size, so a bound can name a texture's size.
+    // A command buffer still in flight keeps its own reference to a texture it samples.
+    fn release_above(&self, bytes: u64) -> bool {
+        let mut state = self.state.lock();
+        let lists = [
+            &state.backend.monochrome_textures,
+            &state.backend.polychrome_textures,
+        ];
+        let textures = lists.iter().flat_map(|list| &list.textures).flatten();
+        let held: u64 = (textures.map(|t| {
+            let bytes_per_pixel = if t.id.kind == AtlasTextureKind::Monochrome {
+                1
+            } else {
+                4
+            };
+            bytes_per_pixel * t.metal_texture.width() as u64 * t.metal_texture.height() as u64
+        }))
+        .sum();
+        if held <= bytes {
+            return false;
+        }
+        state.remove_where(|_| true);
+        true
+    }
 }
 
 impl AtlasBackend for MetalAtlasTextures {
@@ -621,6 +646,43 @@ mod tests {
         atlas.remove(&medium_key_a);
         let tile_c = insert_tile(&atlas, medium_key_c, medium);
         assert_eq!(tile_c.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_release_frees_every_texture() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        // A text texture counts its pixels, a byte each, not Metal's allocated size.
+        let glyph = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(1),
+            font_size: gpui::px(12.),
+            subpixel_variant: gpui::point(0, 0),
+            scale_factor: 2.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let size = gpui::size(DevicePixels(10), DevicePixels(10));
+        let bytes = Cow::<[u8]>::Owned(vec![0; 100]);
+        atlas
+            .get_or_insert_with(glyph, &mut || Ok(Some((size, bytes.clone()))))
+            .unwrap();
+        assert!(!atlas.release_above(1 << 20));
+        assert!(atlas.release_above((1 << 20) - 1));
+        // Two tiles share one texture, which is counted once.
+        let small = gpui::size(DevicePixels(300), DevicePixels(300));
+        let tile = insert_tile(&atlas, make_image_key(0, 0), small);
+        assert_eq!(
+            insert_tile(&atlas, make_image_key(1, 0), small).texture_id,
+            tile.texture_id
+        );
+        // One 1024-pixel texture of four bytes a pixel.
+        assert!(!atlas.release_above(4 << 20));
+        assert!(atlas.release_above((4 << 20) - 1));
+        assert_eq!(atlas.texture_bytes(tile.texture_id), 0, "the texture went");
+        assert!(!atlas.release_above(0), "nothing left");
     }
 
     #[test]
