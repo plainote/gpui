@@ -71,7 +71,7 @@ use std::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod native_views;
@@ -679,6 +679,8 @@ struct MacWindowState {
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     next_frame_size: Option<Size<Pixels>>,
     restore_resize_redraw: Option<Box<dyn FnOnce()>>,
+    present_retry_at: Option<Instant>,
+    present_retry_wake: Option<gpui::Task<()>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
     should_close_callback: Option<Box<dyn FnMut() -> bool>>,
@@ -912,6 +914,7 @@ impl MacWindowState {
     }
 
     fn stop_display_link(&mut self) {
+        self.present_retry_wake.take();
         match &mut self.frame_source {
             FrameSource::View(link) => link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
@@ -1216,6 +1219,8 @@ impl MacWindow {
                     resize_callback: None,
                     next_frame_size: None,
                     restore_resize_redraw: None,
+                    present_retry_at: None,
+                    present_retry_wake: None,
                     moved_callback: None,
                     display_changed_callback: None,
                     should_close_callback: None,
@@ -3872,18 +3877,48 @@ fn run_frame(
     if transactional {
         present_with_transaction(state);
     }
-    options.require_presentation |= state.lock().renderer.needs_present_again();
+    let retry_due = {
+        let lock = state.lock();
+        lock.renderer.needs_present_again()
+            && lock.present_retry_at.is_none_or(|at| Instant::now() >= at)
+    };
+    options.require_presentation |= retry_due;
     callback(options);
     end_frame_resize(state);
 
     let mut lock = state.lock();
     lock.renderer.set_presents_with_transaction(false);
     lock.request_frame_callback = Some(callback);
-    if lock.renderer.needs_present_again()
-        && let FrameSource::View(frames) = &lock.frame_source
-    {
-        frames.wake();
+    if lock.renderer.needs_present_again() {
+        if retry_due || lock.present_retry_at.is_none() {
+            lock.present_retry_wake.take();
+            lock.present_retry_at = Some(Instant::now() + Duration::from_millis(100));
+        }
+        arm_present_retry(&mut lock);
+    } else {
+        lock.present_retry_at = None;
+        lock.present_retry_wake.take();
     }
+}
+
+fn arm_present_retry(state: &mut MacWindowState) {
+    let (Some(at), FrameSource::View(frames)) = (state.present_retry_at, &state.frame_source) else {
+        return;
+    };
+    if state.present_retry_wake.is_some()
+        || !state.native_window().occlusionState().contains(NSWindowOcclusionState::Visible)
+    {
+        return;
+    }
+
+    let frames = Rc::downgrade(frames);
+    let timer = state.background_executor.timer(at.saturating_duration_since(Instant::now()));
+    state.present_retry_wake = Some(state.foreground_executor.spawn(async move {
+        timer.await;
+        if let Some(frames) = frames.upgrade() {
+            frames.wake();
+        }
+    }));
 }
 
 fn present_with_transaction(state: &Rc<Mutex<MacWindowState>>) {
