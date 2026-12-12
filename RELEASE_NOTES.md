@@ -44,9 +44,11 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui: Add `Window::paint_glass_styled` with configurable dispersion and frost on Metal.
 - gpui: Add `Window::paint_glass_fused` to join glass shapes on Metal.
-- gpui: Add `Window::paint_glass` for a refracted backdrop on Metal, with a flat tint on wgpu and Direct3D 11.
+- gpui: Add `Window::paint_glass` for a refracted backdrop on macOS Metal, with a flat tint on iOS, wgpu and Direct3D 11.
 
 ### Changed
+
+- gpui_platform_apple: Fuse glass groups around a hub, fade their coverage with element opacity, and skip backdrop blur for opaque tints.
 
 - gpui_platform_apple: Reuse the glass blur pyramid across batches when no new draw intersects the next glass.
 
