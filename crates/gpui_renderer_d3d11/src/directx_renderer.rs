@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, Glass, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath,
+    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene,
+    Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -24,13 +25,16 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            },
             Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
-                D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
-                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
-                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
+                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
@@ -69,6 +73,7 @@ use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const GLASS_BLUR_LEVELS: usize = 4;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Renders GPUI scenes into a window using Direct3D 11.
@@ -115,6 +120,21 @@ struct DirectXResources {
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+    glass: Option<GlassTargets>,
+}
+
+/// The swap chain buffer is copied to a shader-readable texture. The levels
+/// then descend from half to one-sixteenth size and ascend back to half size.
+struct GlassTargets {
+    copy: ID3D11Texture2D,
+    copy_srv: Option<ID3D11ShaderResourceView>,
+    levels: Vec<GlassLevel>,
+}
+
+struct GlassLevel {
+    rtv: Option<ID3D11RenderTargetView>,
+    srv: Option<ID3D11ShaderResourceView>,
+    viewport: D3D11_VIEWPORT,
 }
 
 struct DirectXRenderPipelines {
@@ -128,6 +148,23 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    glass: PipelineState<Glass>,
+    glass_downsample: GlassBlurPass,
+    glass_upsample: GlassBlurPass,
+}
+
+struct GlassBlurPass {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+}
+
+impl GlassBlurPass {
+    fn new(device: &ID3D11Device, module: ShaderModule) -> Result<Self> {
+        Ok(Self {
+            vertex: create_vertex_shader(device, shader_bytes(module, ShaderStage::Vertex)?)?,
+            fragment: create_fragment_shader(device, shader_bytes(module, ShaderStage::Fragment)?)?,
+        })
+    }
 }
 
 struct DirectXGlobalElements {
@@ -420,7 +457,7 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        let quads = scene.quads_with_glass_tint();
+        let quads = &scene.quads;
         let depth_scale = quad_depth_scale(quads.len());
         self.pre_draw(
             &match background_appearance {
@@ -429,7 +466,7 @@ impl D3D11Renderer {
             },
             depth_scale,
         )?;
-        self.upload_scene_buffers(scene, &quads)?;
+        self.upload_scene_buffers(scene)?;
 
         let annotation = self
             .devices
@@ -437,15 +474,10 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !quads.is_empty() {
-            let _annotation = annotation.as_ref().map(|annotation| {
-                Annotation::new(
-                    annotation,
-                    HSTRING::from(format!("opaque quads ({})", quads.len())),
-                )
-            });
-            self.draw_opaque_quads(quads.len())?;
-        }
+        // Glass reads the color target. Only run the opaque pre-pass up to
+        // the next glass batch, then resume it after that batch has drawn.
+        let mut opaque_end = glass_quad_limit(scene, 0, 0);
+        self.draw_opaque_quads(0..opaque_end, annotation.as_ref())?;
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -456,20 +488,29 @@ impl D3D11Renderer {
 
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass(_)) {
+            let depth = quad_depth(quad_cursor, depth_scale);
+            if matches!(&batch, PrimitiveBatch::Quads(_)) {
                 self.set_viewport_depth_range(0.0, 1.0)?;
             } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
                 self.set_viewport_depth_range(depth, depth)?;
             }
 
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                // PORT STUB(glass-d3d): Glass instances are uploaded as flat tint quads.
-                PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass(range) => {
-                    let start = quad_cursor as usize;
+                PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(start, range.len())
+                    self.draw_quads(range.start, range.len())
+                }
+                PrimitiveBatch::Glass(range) => {
+                    let glass_end = range.end;
+                    self.draw_glass(range, depth)?;
+                    let next_opaque_end = glass_quad_limit(scene, glass_end, opaque_end);
+                    if next_opaque_end > opaque_end {
+                        self.set_viewport_depth_range(0.0, 1.0)?;
+                        self.draw_opaque_quads(opaque_end..next_opaque_end, annotation.as_ref())?;
+                        opaque_end = next_opaque_end;
+                    }
+                    Ok(())
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -607,8 +648,21 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(
+        &self,
+        range: Range<usize>,
+        annotation: Option<&ID3DUserDefinedAnnotation>,
+    ) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
         let devices = self.devices.as_ref().context("devices missing")?;
+        let _annotation = annotation.map(|annotation| {
+            Annotation::new(
+                annotation,
+                HSTRING::from(format!("opaque quads ({})", range.len())),
+            )
+        });
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
             &self.pipelines.quad_pipeline,
@@ -616,7 +670,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            range.start as u32..range.end as u32,
         )
     }
 
@@ -674,7 +728,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene, quads: &[gpui::Quad]) -> Result<()> {
+    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
         if !scene.shadows.is_empty() {
@@ -685,11 +739,19 @@ impl D3D11Renderer {
             )?;
         }
 
-        if !quads.is_empty() {
+        if !scene.quads.is_empty() {
             self.pipelines.quad_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                quads,
+                &scene.quads,
+            )?;
+        }
+
+        if !scene.glass.is_empty() {
+            self.pipelines.glass.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &scene.glass,
             )?;
         }
 
@@ -807,6 +869,81 @@ impl D3D11Renderer {
             tile_range.start as u32,
             tile_range.len() as u32,
         )
+    }
+
+    fn draw_glass(&mut self, range: Range<usize>, depth: f32) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let context = &devices.device_context;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("missing render target")?;
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        if resources.glass.is_none() {
+            resources.glass = Some(create_glass_targets(
+                &devices.device,
+                resources.viewport.Width as u32,
+                resources.viewport.Height as u32,
+            )?);
+        }
+        let glass = resources.glass.as_ref().context("glass targets missing")?;
+        let unbound = [None];
+        let sampler = slice::from_ref(&self.globals.sampler);
+        let viewport = D3D11_VIEWPORT {
+            MinDepth: depth,
+            MaxDepth: depth,
+            ..resources.viewport
+        };
+
+        // SAFETY: All views belong to this context's device and remain live
+        // through the calls. Each source is unbound before switching targets.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.CopyResource(&glass.copy, render_target);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.OMSetBlendState(None, None, u32::MAX);
+            context.PSSetSamplers(0, Some(sampler));
+            let mut source = &glass.copy_srv;
+            for (index, level) in glass.levels.iter().enumerate() {
+                let pass = if index < GLASS_BLUR_LEVELS {
+                    &self.pipelines.glass_downsample
+                } else {
+                    &self.pipelines.glass_upsample
+                };
+                context.OMSetRenderTargets(Some(slice::from_ref(&level.rtv)), None);
+                context.RSSetViewports(Some(slice::from_ref(&level.viewport)));
+                context.VSSetShader(&pass.vertex, None);
+                context.PSSetShader(&pass.fragment, None);
+                context.PSSetShaderResources(0, Some(slice::from_ref(source)));
+                context.Draw(3, 0);
+                context.PSSetShaderResources(0, Some(&unbound));
+                source = &level.srv;
+            }
+            context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            context.RSSetViewports(Some(slice::from_ref(&viewport)));
+            // Keep t2 and t3 intact for the path buffers.
+            context.PSSetShaderResources(4, Some(slice::from_ref(&glass.levels[0].srv)));
+        }
+
+        let result = self.pipelines.glass.draw_range_with_texture(
+            context,
+            slice::from_ref(&glass.levels[glass.levels.len() - 1].srv),
+            batch_params,
+            sampler,
+            range.start as u32,
+            range.len() as u32,
+        );
+        // SAFETY: The one-element array unbinds the light pyramid view.
+        unsafe { context.PSSetShaderResources(4, Some(&unbound)) };
+        result
     }
 
     fn draw_underlines(&mut self, start: usize, len: usize) -> Result<()> {
@@ -986,6 +1123,7 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
+            glass: None,
         })
     }
 
@@ -1008,6 +1146,7 @@ impl DirectXResources {
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
+        self.glass = None;
         Ok(())
     }
 }
@@ -1078,6 +1217,15 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            glass: PipelineState::new(
+                device,
+                "glass_pipeline",
+                ShaderModule::Glass,
+                4,
+                create_blend_state(device)?,
+            )?,
+            glass_downsample: GlassBlurPass::new(device, ShaderModule::GlassDownsample)?,
+            glass_upsample: GlassBlurPass::new(device, ShaderModule::GlassUpsample)?,
         })
     }
 }
@@ -1346,22 +1494,20 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
+    /// Draws the range of quads, last first. The vertex shader drops all but opaque
     /// rectangles.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        range: Range<u32>,
     ) -> Result<()> {
-        if quad_count == 0 {
-            return Ok(());
-        }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = range.end - range.start;
+        quad_pipeline.ensure_range(range.start, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, range.end - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1371,6 +1517,7 @@ impl OpaqueQuadPipeline {
             &self.blend_state,
             &self.depth_stencil_state,
         );
+        // SAFETY: The instance range was checked against the uploaded buffer.
         unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
         Ok(())
     }
@@ -1497,6 +1644,85 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
     }];
     unsafe { device_context.RSSetViewports(Some(&viewport)) };
     viewport[0]
+}
+
+fn glass_quad_limit(scene: &Scene, glass_start: usize, quad_start: usize) -> usize {
+    match scene.glass.get(glass_start) {
+        // Quads sort before glass at the same scene order.
+        Some(glass) => {
+            quad_start + scene.quads[quad_start..].partition_point(|quad| quad.order <= glass.order)
+        }
+        None => scene.quads.len(),
+    }
+}
+
+fn create_glass_targets(device: &ID3D11Device, width: u32, height: u32) -> Result<GlassTargets> {
+    let texture = |width: u32, height: u32, render_target: bool| -> Result<ID3D11Texture2D> {
+        let bind = D3D11_BIND_SHADER_RESOURCE.0
+            | if render_target {
+                D3D11_BIND_RENDER_TARGET.0
+            } else {
+                0
+            };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut output = None;
+        // SAFETY: The descriptor is initialized and the output slot is writable.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut output))? };
+        output.context("glass texture missing")
+    };
+    let srv = |texture: &ID3D11Texture2D| -> Result<Option<ID3D11ShaderResourceView>> {
+        let mut view = None;
+        // SAFETY: The texture belongs to this device and supports shader resources.
+        unsafe { device.CreateShaderResourceView(texture, None, Some(&mut view))? };
+        Ok(Some(view.context("glass shader resource view missing")?))
+    };
+    let copy = texture(width, height, false)?;
+    let copy_srv = srv(&copy)?;
+    let level_size = |level: usize| {
+        let divisor = 2u32 << level;
+        ((width / divisor).max(1), (height / divisor).max(1))
+    };
+    let levels = (0..GLASS_BLUR_LEVELS)
+        .map(level_size)
+        .chain((0..GLASS_BLUR_LEVELS - 1).rev().map(level_size))
+        .map(|(width, height)| {
+            let texture = texture(width, height, true)?;
+            let mut rtv = None;
+            // SAFETY: This texture was created with the render target bind flag.
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv))? };
+            Ok(GlassLevel {
+                srv: srv(&texture)?,
+                rtv: Some(rtv.context("glass render target view missing")?),
+                viewport: D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: width as f32,
+                    Height: height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(GlassTargets {
+        copy,
+        copy_srv,
+        levels,
+    })
 }
 
 #[inline]
@@ -1783,6 +2009,9 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        GlassDownsample,
+        GlassUpsample,
+        Glass,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1799,6 +2028,20 @@ pub(crate) mod shader_resources {
 
     pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
         let bytes: &'static [u8] = match (module, stage) {
+            (ShaderModule::GlassDownsample, ShaderStage::Vertex) => {
+                compiled_shader!("glass_downsample_vs")
+            }
+            (ShaderModule::GlassDownsample, ShaderStage::Fragment) => {
+                compiled_shader!("glass_downsample_ps")
+            }
+            (ShaderModule::GlassUpsample, ShaderStage::Vertex) => {
+                compiled_shader!("glass_upsample_vs")
+            }
+            (ShaderModule::GlassUpsample, ShaderStage::Fragment) => {
+                compiled_shader!("glass_upsample_ps")
+            }
+            (ShaderModule::Glass, ShaderStage::Vertex) => compiled_shader!("glass_vs"),
+            (ShaderModule::Glass, ShaderStage::Fragment) => compiled_shader!("glass_ps"),
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
