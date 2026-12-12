@@ -2679,6 +2679,10 @@ impl QueryPool {
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
+        Ok(Self::with_context(context, target_format))
+    }
+
+    fn with_context(context: WgpuContext, target_format: wgpu::TextureFormat) -> Self {
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -2692,14 +2696,14 @@ impl WgpuHeadlessRenderer {
             wgpu::CompositeAlphaMode::Opaque,
         );
 
-        Ok(Self {
+        Self {
             context,
             core,
             render_target: None,
             observed_error_generation,
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler,
-        })
+        }
     }
 
     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
@@ -3103,7 +3107,8 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn glass_blurs_only_earlier_draws() -> Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let (context, format) = WgpuContext::headless_for_test()?;
+        let mut renderer = WgpuHeadlessRenderer::with_context(context, format);
         let mut scene = Scene::default();
         let background = solid_quad(0., 0., 64., 64., gpui::red());
         let bounds = background.bounds;
@@ -3123,7 +3128,8 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn opaque_glass_fades_without_building_a_pyramid() -> Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let (context, format) = WgpuContext::headless_for_test()?;
+        let mut renderer = WgpuHeadlessRenderer::with_context(context, format);
         let mut scene = Scene::default();
         let background = solid_quad(0., 0., 64., 64., gpui::blue());
         let bounds = background.bounds;
