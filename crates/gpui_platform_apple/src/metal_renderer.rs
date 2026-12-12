@@ -999,6 +999,10 @@ impl MetalRenderer {
                 GlassInputIndex::Range as usize,
             );
             encoder.setFragmentTexture_atIndex(Some(blurred), GlassInputIndex::Blurred as usize);
+            encoder.setFragmentTexture_atIndex(
+                self.glass_textures.first().map(|texture| texture.as_ref()),
+                GlassInputIndex::Light as usize,
+            );
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -1853,6 +1857,7 @@ enum GlassInputIndex {
     ViewportSize = 0,
     Blurred = 3,
     Range = 4,
+    Light = 5,
 }
 
 #[repr(C)]
