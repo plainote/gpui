@@ -969,6 +969,7 @@ impl MetalRenderer {
         };
         encoder.setRenderPipelineState(&self.glass_pipeline_state);
         let glass = &instance_bindings.glass;
+        let batch_range = [range.start as u32, range.end as u32];
         // SAFETY: The range indexes the uploaded glass instances. Metal retains
         // the buffer and texture and copies the viewport dimensions.
         unsafe {
@@ -986,6 +987,16 @@ impl MetalRenderer {
                 ptr::NonNull::from(&viewport_size).cast(),
                 mem::size_of_val(&viewport_size),
                 GlassInputIndex::ViewportSize as usize,
+            );
+            encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&batch_range).cast(),
+                mem::size_of_val(&batch_range),
+                GlassInputIndex::Range as usize,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&batch_range).cast(),
+                mem::size_of_val(&batch_range),
+                GlassInputIndex::Range as usize,
             );
             encoder.setFragmentTexture_atIndex(Some(blurred), GlassInputIndex::Blurred as usize);
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -1841,6 +1852,7 @@ enum GlassInputIndex {
     Glass = 2,
     ViewportSize = 0,
     Blurred = 3,
+    Range = 4,
 }
 
 #[repr(C)]

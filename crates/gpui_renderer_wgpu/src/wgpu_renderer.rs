@@ -1746,11 +1746,21 @@ impl WgpuRendererCore {
             )?,
         };
         if !scene.glass.is_empty() {
-            bindings.glass = Some(self.write_instance_binding(
-                "glass_bind_group",
-                instance_offset,
-                &scene.glass,
-            )?);
+            // The shader needs the glass batch limits on either instance
+            // transport. Store distances relative to the current instance so
+            // the texture transport's absolute base index cancels out.
+            let mut glass = scene.glass.clone();
+            for batch in scene.batches() {
+                if let PrimitiveBatch::Glass { range, .. } = batch {
+                    let count = range.len() as u32;
+                    for (index, shape) in glass[range].iter_mut().enumerate() {
+                        shape.order = index as u32;
+                        shape.pad2[1] = count - index as u32;
+                    }
+                }
+            }
+            bindings.glass =
+                Some(self.write_instance_binding("glass_bind_group", instance_offset, &glass)?);
         }
         Ok(bindings)
     }

@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Add `Window::paint_glass_fused` to join glass shapes on Metal.
 - gpui: Add `Window::paint_glass` for a refracted backdrop on Metal, with a flat tint on wgpu and Direct3D 11.
 
 ### Changed
