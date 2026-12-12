@@ -851,19 +851,21 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
-                PrimitiveBatch::Glass(range) => {
-                    command_encoder.endEncoding();
-                    self.blur_for_glass(texture, viewport_size, &command_buffer)?;
-                    command_encoder = new_command_encoder_for_texture(
-                        &command_buffer,
-                        texture,
-                        &depth_texture,
-                        viewport_size,
-                        depth_scale,
-                        None,
-                        preserve_depth,
-                    )?;
-                    command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                PrimitiveBatch::Glass { range, blur } => {
+                    if blur {
+                        command_encoder.endEncoding();
+                        self.blur_for_glass(texture, viewport_size, &command_buffer)?;
+                        command_encoder = new_command_encoder_for_texture(
+                            &command_buffer,
+                            texture,
+                            &depth_texture,
+                            viewport_size,
+                            depth_scale,
+                            None,
+                            preserve_depth,
+                        )?;
+                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    }
                     command_encoder.setViewport(batch_viewport);
                     self.draw_glass(
                         range.clone(),
@@ -2044,6 +2046,55 @@ mod tests {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn glass_excludes_opaque_quads_painted_later() -> Result<()> {
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.), ScaledPixels(64.)),
+        };
+        let mask = ContentMask { bounds };
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask: mask,
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(Glass {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            corner_radius: ScaledPixels(0.),
+            bezel: ScaledPixels(0.),
+            refraction: ScaledPixels(0.),
+            rim: 0.,
+            tint: gpui::transparent_black(),
+            dispersion: 0.,
+            frost: 1.,
+            pad2: [0; 2],
+        });
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds {
+                size: size(ScaledPixels(32.), ScaledPixels(64.)),
+                ..bounds
+            },
+            content_mask: mask,
+            background: gpui::blue().into(),
+            ..Default::default()
+        });
+        scene.pop_layer();
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+        assert_eq!(image.get_pixel(16, 32).0, [0, 0, 255, 255]);
+        assert_eq!(image.get_pixel(33, 32).0, [255, 0, 0, 255]);
         Ok(())
     }
 

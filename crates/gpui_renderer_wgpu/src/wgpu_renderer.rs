@@ -1476,13 +1476,15 @@ impl WgpuRendererCore {
             for batch in scene.batches() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) =
-                    if matches!(&batch, PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass(_)) {
-                        (0.0, 1.0)
-                    } else {
-                        let depth = quad_depth(quad_cursor, depth_scale);
-                        (depth, depth)
-                    };
+                let (minimum_depth, maximum_depth) = if matches!(
+                    &batch,
+                    PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass { .. }
+                ) {
+                    (0.0, 1.0)
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    (depth, depth)
+                };
                 pass.set_viewport(
                     0.0,
                     0.0,
@@ -1494,7 +1496,7 @@ impl WgpuRendererCore {
 
                 match batch {
                     // PORT STUB(glass-wgpu): Glass instances are uploaded as flat tint quads.
-                    PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass(range) => {
+                    PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass { range, .. } => {
                         let start = quad_cursor as usize;
                         quad_cursor += range.len() as u32;
                         self.draw_instances(

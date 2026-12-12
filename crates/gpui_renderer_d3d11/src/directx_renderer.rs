@@ -456,7 +456,10 @@ impl D3D11Renderer {
 
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass(_)) {
+            if matches!(
+                &batch,
+                PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass { .. }
+            ) {
                 self.set_viewport_depth_range(0.0, 1.0)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
@@ -466,7 +469,7 @@ impl D3D11Renderer {
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 // PORT STUB(glass-d3d): Glass instances are uploaded as flat tint quads.
-                PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass(range) => {
+                PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass { range, .. } => {
                     let start = quad_cursor as usize;
                     quad_cursor += range.len() as u32;
                     self.draw_quads(start, range.len())
