@@ -6136,7 +6136,7 @@ impl Window {
     ///
     /// Fusion is limited to a single glass batch. Paint the members consecutively
     /// in compositing order. An intervening draw can split the batch even when
-    /// it lies outside the group's bounds.
+    /// it lies outside the group's bounds. Metal and wgpu support fusion.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_glass_fused(
         &mut self,
@@ -6202,9 +6202,9 @@ impl Window {
             dispersion: dispersion.clamp(0., 1.),
             frost: frost.clamp(0., 1.),
             // The element's transparency (1 - opacity) as f32 bits, so a zeroed word
-            // means fully opaque. Metal takes the opacity back out of the tint and rim
-            // and scales the shape's coverage, so fading reveals the backdrop.
-            // The flat-fill renderers use the already-scaled tint alpha.
+            // means fully opaque. Metal and wgpu recover the unscaled tint and rim
+            // and scale the shape's coverage, so fading reveals the backdrop.
+            // Other renderers use the already-scaled tint alpha.
             pad2: [(1. - opacity.clamp(0., 1.)).to_bits(), 0],
         });
     }

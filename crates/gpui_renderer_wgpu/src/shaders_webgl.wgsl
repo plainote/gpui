@@ -284,3 +284,22 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_corners(&cursor),
     );
 }
+
+// Glass occupies 22 words per instance. Its stride stays identical to storage.
+fn load_glass(instance_id: u32) -> Glass {
+    var cursor = instance_cursor(instance_id * 22u);
+    return Glass(
+        read_word(&cursor),
+        read_word(&cursor),
+        read_bounds(&cursor),
+        read_bounds(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        read_hsla(&cursor),
+        read_f32(&cursor),
+        read_f32(&cursor),
+        vec2<u32>(read_word(&cursor), read_word(&cursor)),
+    );
+}

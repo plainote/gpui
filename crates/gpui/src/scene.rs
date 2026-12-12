@@ -431,7 +431,7 @@ impl Scene {
         self.batches_impl(None, true)
     }
 
-    /// Batches for the Metal pyramid and hub unions. Pass no viewport to draw
+    /// Batches for the shared blur pyramid and hub unions. Pass no viewport to draw
     /// flat tints in the same order without tracking backdrop reuse.
     pub fn batches_with_glass_viewport(
         &self,

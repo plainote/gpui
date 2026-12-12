@@ -10,11 +10,19 @@ use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+
+#[path = "wgpu_glass.rs"]
+mod glass;
+
+use glass::{
+    GlassPipelines, GlassTargets, begin_scene_pass, end_pass, glass_quad_limit, glass_uses_pyramid,
+};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -24,12 +32,14 @@ const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_storage.wgsl"),
+    include_str!("shaders_glass.wgsl"),
 );
 
 /// Shader variant for adapters without storage buffers (WebGL2 and some OpenGL ES drivers).
 const WEBGL_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_webgl.wgsl"),
+    include_str!("shaders_glass.wgsl"),
 );
 
 /// Subpixel text rendering requires dual-source blending, so it gets its own variants.
@@ -37,6 +47,7 @@ const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
     include_str!("shaders_storage.wgsl"),
+    include_str!("shaders_glass.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
 
@@ -44,6 +55,7 @@ const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
     "enable dual_source_blending;\n",
     include_str!("shaders.wgsl"),
     include_str!("shaders_webgl.wgsl"),
+    include_str!("shaders_glass.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
 
@@ -123,6 +135,7 @@ pub struct WgpuSurfaceConfig {
 }
 
 struct WgpuPipelines {
+    glass: GlassPipelines,
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
@@ -161,6 +174,7 @@ struct InstanceAllocation {
 }
 
 struct InstanceBindings {
+    glass: Option<InstanceBinding>,
     quads: InstanceBinding,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
@@ -175,6 +189,7 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
+    glass_textures: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
 }
 
@@ -225,11 +240,8 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    glass_targets: Option<GlassTargets>,
+    glass_placeholder: Option<wgpu::BindGroup>,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -610,24 +622,36 @@ impl WgpuRendererCore {
             })
         };
 
+        let texture_entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
         let texture = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture_layout"),
+            entries: &texture_entries,
+        });
+        let glass_textures = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glass_textures_layout"),
             entries: &[
+                texture_entries[0],
+                texture_entries[1],
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
+                    binding: 2,
+                    ..texture_entries[0]
                 },
             ],
         });
@@ -681,6 +705,7 @@ impl WgpuRendererCore {
             instances,
             path_tiles,
             texture,
+            glass_textures,
             surfaces,
         }
     }
@@ -978,12 +1003,49 @@ impl WgpuRendererCore {
             &layouts.surfaces,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
+            &[Some(color_target.clone())],
             false,
             &shader_module,
         );
 
+        let glass = GlassPipelines {
+            shape: create_pipeline(
+                "glass",
+                "vs_glass",
+                "fs_glass",
+                &layouts.globals,
+                &layouts.instances,
+                Some(&layouts.glass_textures),
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(color_target)],
+                false,
+                &shader_module,
+            ),
+            downsample: glass::fullscreen_pipeline(
+                device,
+                &layouts.texture,
+                surface_format,
+                &shader_module,
+                "fs_glass_downsample",
+            ),
+            upsample: glass::fullscreen_pipeline(
+                device,
+                &layouts.texture,
+                surface_format,
+                &shader_module,
+                "fs_glass_upsample",
+            ),
+            present: glass::fullscreen_pipeline(
+                device,
+                &layouts.texture,
+                surface_format,
+                &shader_module,
+                "fs_glass_present",
+            ),
+        };
+
         WgpuPipelines {
+            glass,
             quads,
             opaque_quads,
             shadows,
@@ -1301,10 +1363,8 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(test, feature = "bench-support", feature = "test-support")
-            ))]
+            glass_targets: None,
+            glass_placeholder: None,
             target_format,
             max_texture_size,
         }
@@ -1319,6 +1379,10 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        if self.target_format != surface_format {
+            self.target_format = surface_format;
+            self.glass_targets = None;
+        }
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1382,10 +1446,10 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
-        let quads = scene.quads_with_glass_tint();
+        let quads = &scene.quads;
         let mut instance_offset = 0;
         let instance_bindings = self
-            .write_instances(scene, &quads, &mut instance_offset)
+            .write_instances(scene, quads, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -1414,14 +1478,32 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
+        let samples_glass = glass_uses_pyramid(&scene.glass);
+        if samples_glass
+            && self
+                .glass_targets
+                .as_ref()
+                .is_none_or(|targets| targets.size != size)
+        {
+            self.glass_targets = Some(GlassTargets::new(
+                self.resources(),
+                self.target_format,
+                size,
+            ));
+        }
+        if !samples_glass && !scene.glass.is_empty() && self.glass_placeholder.is_none() {
+            self.glass_placeholder = Some(glass::placeholder(self.resources()));
+        }
+        self.ensure_depth_texture(size, samples_glass);
+        let glass_targets = self.glass_targets.as_ref().filter(|_| samples_glass);
+        let color_view = glass_targets.map_or(frame_view, |targets| &targets.color.view);
         let depth_view = &self
             .depth_texture
             .as_ref()
             .context("depth texture missing")?
             .view;
         // Quads are written first, so their instance indices are their
-        // indices in the merged quad list on both transports, which the quad depths
+        // indices in the scene on both transports, which the quad depths
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
@@ -1433,39 +1515,27 @@ impl WgpuRendererCore {
                 });
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                timestamp_writes: queries
-                    .as_deref_mut()
-                    .and_then(|queries| queries.timestamp_writes()),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            if let Some(queries) = queries.as_deref_mut() {
-                queries.pass_began(&mut pass);
-            }
-            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-
+            let mut pass = begin_scene_pass(
+                &mut encoder,
+                color_view,
+                depth_view,
+                Some(clear_color),
+                samples_glass,
+                &mut queries,
+            );
+            let resources = self.resources();
+            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+            // Only pre-paint quads below the next glass read. Continue the
+            // pre-pass after each glass batch using the existing depth buffer.
+            let mut opaque_end = if samples_glass {
+                glass_quad_limit(scene, 0, 0)
+            } else {
+                quads.len()
+            };
             self.draw_instances(
                 &instance_bindings.quads,
-                &self.resources().pipelines.opaque_quads,
-                instance_range(0..quads.len()),
+                &resources.pipelines.opaque_quads,
+                instance_range(0..opaque_end),
                 &mut pass,
             );
 
@@ -1473,13 +1543,11 @@ impl WgpuRendererCore {
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
-            for batch in scene.batches_without_glass_reuse() {
+            let mut pyramid_dirty = true;
+            for batch in scene.batches_with_glass_viewport(samples_glass.then_some(size)) {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(
-                    &batch,
-                    PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass { .. }
-                ) {
+                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
                     (0.0, 1.0)
                 } else {
                     let depth = quad_depth(quad_cursor, depth_scale);
@@ -1495,8 +1563,7 @@ impl WgpuRendererCore {
                 );
 
                 match batch {
-                    // PORT STUB(glass-wgpu): Glass instances are uploaded as flat tint quads.
-                    PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass { range, .. } => {
+                    PrimitiveBatch::Quads(range) => {
                         let start = quad_cursor as usize;
                         quad_cursor += range.len() as u32;
                         self.draw_instances(
@@ -1505,6 +1572,61 @@ impl WgpuRendererCore {
                             instance_range(start..quad_cursor as usize),
                             &mut pass,
                         )
+                    }
+                    PrimitiveBatch::Glass { range, blur } => {
+                        let instances = instance_bindings
+                            .glass
+                            .as_ref()
+                            .context("glass instances missing")?;
+                        pyramid_dirty |= blur;
+                        if pyramid_dirty && glass_uses_pyramid(&scene.glass[range.clone()]) {
+                            let targets = glass_targets.context("glass frame target missing")?;
+                            end_pass(pass, &mut queries);
+                            targets.blur(&mut encoder, &resources.pipelines.glass, &mut queries);
+                            pyramid_dirty = false;
+                            pass = begin_scene_pass(
+                                &mut encoder,
+                                color_view,
+                                depth_view,
+                                None,
+                                true,
+                                &mut queries,
+                            );
+                            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                            pass.set_viewport(
+                                0.,
+                                0.,
+                                viewport_width,
+                                viewport_height,
+                                minimum_depth,
+                                maximum_depth,
+                            );
+                        }
+                        let samples = glass_targets
+                            .map(|targets| &targets.glass_samples)
+                            .or(self.glass_placeholder.as_ref())
+                            .context("glass sample bindings missing")?;
+                        pass.set_bind_group(2, samples, &[]);
+                        self.draw_instances(
+                            instances,
+                            &resources.pipelines.glass.shape,
+                            instance_range(range.clone()),
+                            &mut pass,
+                        );
+
+                        if opaque_end < quads.len() {
+                            let next_opaque_end = glass_quad_limit(scene, range.end, opaque_end);
+                            if next_opaque_end > opaque_end {
+                                pass.set_viewport(0., 0., viewport_width, viewport_height, 0., 1.);
+                                self.draw_instances(
+                                    &instance_bindings.quads,
+                                    &resources.pipelines.opaque_quads,
+                                    instance_range(opaque_end..next_opaque_end),
+                                    &mut pass,
+                                );
+                                opaque_end = next_opaque_end;
+                            }
+                        }
                     }
                     PrimitiveBatch::Shadows(range) => self.draw_instances(
                         &instance_bindings.shadows,
@@ -1570,31 +1692,39 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            if let Some(queries) = queries {
-                queries.pass_ending(&mut pass);
-            }
+            end_pass(pass, &mut queries);
         }
 
+        if let Some(targets) = glass_targets {
+            glass::fullscreen_pass(
+                &mut encoder,
+                frame_view,
+                &self.resources().pipelines.glass.present,
+                &targets.color.sample,
+                &mut queries,
+            );
+        }
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, preserve: bool) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
-        if let Some(depth_texture) = &self.depth_texture
-            && depth_texture.texture.width() == width
-            && depth_texture.texture.height() == height
-        {
-            return;
-        }
-        let usage = if self.transient_attachments {
+        let usage = if self.transient_attachments && !preserve {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
         };
+        if let Some(depth_texture) = &self.depth_texture
+            && depth_texture.texture.width() == width
+            && depth_texture.texture.height() == height
+            && depth_texture.texture.usage() == usage
+        {
+            return;
+        }
         let texture = self
             .resources()
             .device
@@ -1623,7 +1753,8 @@ impl WgpuRendererCore {
         quads: &[gpui::Quad],
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
-        Ok(InstanceBindings {
+        let mut bindings = InstanceBindings {
+            glass: None,
             quads: self.write_instance_binding("quads_bind_group", instance_offset, quads)?,
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
@@ -1651,7 +1782,30 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
-        })
+        };
+        if !scene.glass.is_empty() {
+            // The shader needs the glass batch limits on either instance
+            // transport. Store distances relative to the current instance so
+            // the texture transport's absolute base index cancels out.
+            let mut glass = Cow::Borrowed(scene.glass.as_slice());
+            if glass.iter().any(|shape| shape.pad & 0xff != 0) {
+                for batch in scene.batches_without_glass_reuse() {
+                    if let PrimitiveBatch::Glass { range, .. } = batch {
+                        let count = range.len() as u32;
+                        for (index, shape) in glass.to_mut()[range].iter_mut().enumerate() {
+                            shape.order = index as u32;
+                            shape.pad2[1] = count - index as u32;
+                        }
+                    }
+                }
+            }
+            bindings.glass = Some(self.write_instance_binding(
+                "glass_bind_group",
+                instance_offset,
+                glass.as_ref(),
+            )?);
+        }
+        Ok(bindings)
     }
 
     fn create_texture_bind_group(
@@ -2872,10 +3026,10 @@ mod tests {
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
         Underline, linear_color_stop, linear_gradient,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
             width: DevicePixels(width),
@@ -2883,7 +3037,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -2909,7 +3063,7 @@ mod tests {
 
     /// Channels are compared with a small tolerance so the assertions hold across
     /// drivers without pinning exact rasterizer output.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
         let actual = image.get_pixel(x, y).0;
         assert!(
@@ -2927,6 +3081,79 @@ mod tests {
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     #[cfg(target_os = "linux")]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    #[cfg(not(target_family = "wasm"))]
+    fn test_glass(bounds: Bounds<ScaledPixels>) -> gpui::Glass {
+        gpui::Glass {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radius: 0.0.into(),
+            bezel: 0.0.into(),
+            refraction: 0.0.into(),
+            rim: 0.,
+            tint: gpui::transparent_black(),
+            dispersion: 0.,
+            frost: 1.,
+            pad2: [0; 2],
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn glass_blurs_only_earlier_draws() -> Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let background = solid_quad(0., 0., 64., 64., gpui::red());
+        let bounds = background.bounds;
+        scene.insert_primitive(background);
+        scene.insert_primitive(solid_quad(0., 0., 32., 64., gpui::blue()));
+        scene.insert_primitive(test_glass(bounds));
+        scene.insert_primitive(solid_quad(0., 0., 32., 64., gpui::rgb(0x00ff00).into()));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 16, 32, [0, 255, 0, 255]);
+        let [red, green, blue, alpha] = image.get_pixel(33, 32).0;
+        assert!(red > 0 && blue > 0 && green <= 3 && alpha == 255);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn opaque_glass_fades_without_building_a_pyramid() -> Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let background = solid_quad(0., 0., 64., 64., gpui::blue());
+        let bounds = background.bounds;
+        scene.insert_primitive(background);
+        let mut red = gpui::red();
+        red.a = 0.5;
+        scene.insert_primitive(gpui::Glass {
+            tint: red,
+            pad2: [0.5_f32.to_bits(), 0],
+            ..test_glass(bounds)
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 32, 32, [128, 0, 128, 255]);
+        assert!(renderer.core.glass_targets.is_none());
+
+        // The opaque batch can establish the scene's checkpoint. A subsequent
+        // sampling batch still has to build the first pyramid for the frame.
+        scene.insert_primitive(solid_quad(0., 0., 1., 1., gpui::blue()));
+        scene.insert_primitive(gpui::Glass {
+            frost: 0.,
+            ..test_glass(bounds)
+        });
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 32, 32, [128, 0, 128, 255]);
+        assert!(renderer.core.glass_targets.is_some());
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -3130,6 +3357,8 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
+        assert_eq!(std::mem::size_of::<gpui::Glass>(), 88);
+        assert_eq!(std::mem::offset_of!(gpui::Glass, pad2), 80);
         assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
