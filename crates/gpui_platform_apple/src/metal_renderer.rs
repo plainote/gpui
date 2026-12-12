@@ -142,6 +142,7 @@ pub struct MetalRenderer {
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    memoryless_depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     glass_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     glass_downsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     glass_upsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -431,6 +432,7 @@ impl MetalRenderer {
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            memoryless_depth_texture: None,
             glass_pipeline_state,
             glass_downsample_pipeline_state,
             glass_upsample_pipeline_state,
@@ -857,6 +859,9 @@ impl MetalRenderer {
                         &command_encoder,
                         surface_textures,
                     ) {
+                        if preserve_depth {
+                            command_encoder.setDepthStoreAction(MTLStoreAction::DontCare);
+                        }
                         command_encoder.endEncoding();
                         return Err(error);
                     }
@@ -878,6 +883,7 @@ impl MetalRenderer {
                     pyramid_dirty |= blur;
                     let samples_pyramid = glass_uses_pyramid(&scene.glass[range.clone()]);
                     if samples_pyramid && pyramid_dirty {
+                        command_encoder.setDepthStoreAction(MTLStoreAction::Store);
                         command_encoder.endEncoding();
                         self.blur_for_glass(texture, viewport_size, &command_buffer)?;
                         pyramid_dirty = false;
@@ -893,6 +899,9 @@ impl MetalRenderer {
                         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
                     }
                     let Some((blurred, light)) = self.glass_sample_textures() else {
+                        if preserve_depth {
+                            command_encoder.setDepthStoreAction(MTLStoreAction::DontCare);
+                        }
                         command_encoder.endEncoding();
                         anyhow::bail!("allocating glass placeholder texture");
                     };
@@ -922,6 +931,9 @@ impl MetalRenderer {
             }
         }
 
+        if preserve_depth {
+            command_encoder.setDepthStoreAction(MTLStoreAction::DontCare);
+        }
         command_encoder.endEncoding();
 
         Ok(command_buffer)
@@ -1087,10 +1099,14 @@ impl MetalRenderer {
         } else {
             MTLStorageMode::Private
         };
-        if let Some(depth_texture) = &self.depth_texture
+        let cached = if storage_mode == MTLStorageMode::Memoryless {
+            &mut self.memoryless_depth_texture
+        } else {
+            &mut self.depth_texture
+        };
+        if let Some(depth_texture) = cached.as_ref()
             && depth_texture.width() == target.width()
             && depth_texture.height() == target.height()
-            && depth_texture.storageMode() == storage_mode
         {
             return Ok(depth_texture.clone());
         }
@@ -1107,7 +1123,7 @@ impl MetalRenderer {
             .device
             .newTextureWithDescriptor(&descriptor)
             .context("allocating depth texture")?;
-        self.depth_texture = Some(depth_texture.clone());
+        *cached = Some(depth_texture.clone());
         Ok(depth_texture)
     }
 
@@ -1591,7 +1607,8 @@ fn new_command_encoder_for_texture(
     depth_attachment.setLoadAction(load_action);
     depth_attachment.setClearDepth(0.0);
     depth_attachment.setStoreAction(if preserve_depth {
-        MTLStoreAction::Store
+        // Resolve the store action when we know whether the next pass loads depth.
+        MTLStoreAction::Unknown
     } else {
         MTLStoreAction::DontCare
     });
@@ -2123,6 +2140,61 @@ mod tests {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn glass_alternating_sampling_frames_reuse_depth_attachments() -> Result<()> {
+        let viewport = size(DevicePixels(64), DevicePixels(64));
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.), ScaledPixels(64.)),
+        };
+        let mut sampling = Scene::default();
+        sampling.insert_primitive(Glass {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radius: ScaledPixels(0.),
+            bezel: ScaledPixels(0.),
+            refraction: ScaledPixels(0.),
+            rim: 0.,
+            tint: gpui::transparent_black(),
+            dispersion: 0.,
+            frost: 1.,
+            pad2: [0; 2],
+        });
+        sampling.finish();
+        let opaque = Scene::default();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.render_scene_to_image(&opaque, viewport)?;
+        let ordinary_depth = renderer
+            .memoryless_depth_texture
+            .as_ref()
+            .or(renderer.depth_texture.as_ref())
+            .unwrap()
+            .clone();
+
+        renderer.render_scene_to_image(&sampling, viewport)?;
+        let sampling_depth = renderer.depth_texture.as_ref().unwrap().clone();
+        renderer.render_scene_to_image(&opaque, viewport)?;
+        assert!(std::ptr::eq(
+            &*ordinary_depth,
+            renderer
+                .memoryless_depth_texture
+                .as_deref()
+                .or(renderer.depth_texture.as_deref())
+                .unwrap()
+        ));
+
+        renderer.render_scene_to_image(&sampling, viewport)?;
+        assert!(std::ptr::eq(
+            &*sampling_depth,
+            renderer.depth_texture.as_deref().unwrap()
+        ));
         Ok(())
     }
 
