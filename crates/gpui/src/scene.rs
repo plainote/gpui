@@ -819,15 +819,22 @@ impl BatchIterator<'_> {
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
             ),
-            (
-                self.glass_iter.peek().map(|g| g.order),
-                PrimitiveKind::Glass,
-            ),
         ];
-        orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
+        let sort_key =
+            |(order, kind): &(Option<DrawOrder>, PrimitiveKind)| (order.unwrap_or(u32::MAX), *kind);
+        orders_and_kinds.sort_by_key(sort_key);
 
-        let first = orders_and_kinds[0];
-        let second = orders_and_kinds[1];
+        let mut first = orders_and_kinds[0];
+        let mut second = orders_and_kinds[1];
+        if let Some(glass) = self.glass_iter.peek() {
+            let candidate = (Some(glass.order), PrimitiveKind::Glass);
+            if first.0.is_none() || sort_key(&candidate) < sort_key(&first) {
+                second = first;
+                first = candidate;
+            } else if sort_key(&candidate) < sort_key(&second) {
+                second = candidate;
+            }
+        }
         let (batch_kind, max_order_and_kind) = if first.0.is_some() {
             (first.1, (second.0.unwrap_or(u32::MAX), second.1))
         } else {

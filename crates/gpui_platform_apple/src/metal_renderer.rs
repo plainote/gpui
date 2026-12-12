@@ -119,6 +119,12 @@ impl InstanceBufferPool {
     }
 }
 
+struct GlassPipelines {
+    draw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    downsample: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    upsample: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
@@ -143,13 +149,13 @@ pub struct MetalRenderer {
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     memoryless_depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    glass_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    glass_downsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    glass_upsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    glass_library: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
+    glass_pipelines: Option<GlassPipelines>,
     glass_textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     glass_textures_size: Size<DevicePixels>,
     glass_placeholder: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     default_framebuffer_only: bool,
+    glass_drawable_readable: bool,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -373,19 +379,6 @@ impl MetalRenderer {
             false,
         )?;
 
-        let glass_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "glass",
-            "glass_vertex",
-            "glass_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let glass_downsample_pipeline_state =
-            build_glass_blur_pipeline_state(&device, &library, "glass_downsample_fragment")?;
-        let glass_upsample_pipeline_state =
-            build_glass_blur_pipeline_state(&device, &library, "glass_upsample_fragment")?;
         let default_framebuffer_only = layer.as_ref().is_some_and(|layer| layer.framebufferOnly());
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
@@ -433,13 +426,13 @@ impl MetalRenderer {
             depth_test_state,
             depth_texture: None,
             memoryless_depth_texture: None,
-            glass_pipeline_state,
-            glass_downsample_pipeline_state,
-            glass_upsample_pipeline_state,
+            glass_library: cfg!(target_os = "macos").then_some(library),
+            glass_pipelines: None,
             glass_textures: Vec::new(),
             glass_textures_size: Size::default(),
             glass_placeholder: None,
             default_framebuffer_only,
+            glass_drawable_readable: false,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -542,12 +535,42 @@ impl MetalRenderer {
         }
     }
 
-    fn configure_glass_drawable(&self, scene: &Scene, layer: &CAMetalLayer) {
-        let framebuffer_only = self.default_framebuffer_only
-            && !(cfg!(target_os = "macos") && glass_uses_pyramid(&scene.glass));
-        if layer.framebufferOnly() != framebuffer_only {
-            layer.setFramebufferOnly(framebuffer_only);
+    fn configure_glass_drawable(&mut self, scene: &Scene, layer: &CAMetalLayer) {
+        let readable = cfg!(target_os = "macos")
+            && self.default_framebuffer_only
+            && glass_uses_pyramid(&scene.glass);
+        if self.glass_drawable_readable != readable {
+            layer.setFramebufferOnly(!readable);
+            self.glass_drawable_readable = readable;
         }
+    }
+
+    fn prepare_glass_pipelines(&mut self) -> Result<()> {
+        if let Some(library) = &self.glass_library {
+            self.glass_pipelines = Some(GlassPipelines {
+                draw: build_pipeline_state(
+                    &self.device,
+                    library,
+                    "glass",
+                    "glass_vertex",
+                    "glass_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                    true,
+                )?,
+                downsample: build_glass_blur_pipeline_state(
+                    &self.device,
+                    library,
+                    "glass_downsample_fragment",
+                )?,
+                upsample: build_glass_blur_pipeline_state(
+                    &self.device,
+                    library,
+                    "glass_upsample_fragment",
+                )?,
+            });
+            self.glass_library = None;
+        }
+        Ok(())
     }
 
     fn render_frame(
@@ -753,6 +776,9 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        if instance_bindings.glass.is_some() {
+            self.prepare_glass_pipelines()?;
+        }
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
             .commandBuffer()
@@ -978,8 +1004,8 @@ impl MetalRenderer {
             .zip(&self.glass_textures)
         {
             let pipeline = match pass {
-                gpui::GlassBlurPass::Downsample(_) => &self.glass_downsample_pipeline_state,
-                gpui::GlassBlurPass::Upsample(_) => &self.glass_upsample_pipeline_state,
+                gpui::GlassBlurPass::Downsample(_) => &pipelines.downsample,
+                gpui::GlassBlurPass::Upsample(_) => &pipelines.upsample,
             };
             let descriptor = MTLRenderPassDescriptor::new();
             // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1046,8 +1072,15 @@ impl MetalRenderer {
         blurred: &ProtocolObject<dyn MTLTexture>,
         light: &ProtocolObject<dyn MTLTexture>,
     ) {
-        encoder.setRenderPipelineState(&self.glass_pipeline_state);
-        let glass = &instance_bindings.glass;
+        let pipelines = self
+            .glass_pipelines
+            .as_ref()
+            .expect("glass pipelines prepared");
+        encoder.setRenderPipelineState(&pipelines.draw);
+        let glass = instance_bindings
+            .glass
+            .as_ref()
+            .expect("glass instances uploaded");
         let batch_range = [range.start as u32, range.end as u32];
         // SAFETY: The range indexes the uploaded glass instances. Metal retains
         // the buffer and texture and copies the viewport dimensions.
@@ -1743,7 +1776,7 @@ struct InstanceBinding {
 }
 
 struct InstanceBindings {
-    glass: InstanceBinding,
+    glass: Option<InstanceBinding>,
     quads: InstanceBinding,
     quad_count: usize,
     path_tiles: InstanceBinding,
@@ -1770,11 +1803,11 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         std::borrow::Cow::Borrowed(scene.quads.as_slice())
     };
     Ok(InstanceBindings {
-        glass: writer.write(if cfg!(target_os = "macos") {
-            &scene.glass
+        glass: if cfg!(target_os = "macos") && !scene.glass.is_empty() {
+            Some(writer.write(&scene.glass)?)
         } else {
-            &[]
-        })?,
+            None
+        },
         quads: writer.write(&quads)?,
         quad_count: quads.len(),
         path_tiles: writer.write(&path_tiles)?,
@@ -2234,6 +2267,41 @@ mod tests {
             MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
         let image = renderer.render_scene_to_image(&scene, viewport)?;
         assert_eq!(image.get_pixel(45, 16).0, [0, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_glass_pipelines_wait_for_first_glass_draw() -> Result<()> {
+        let viewport = size(DevicePixels(32), DevicePixels(32));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.render_scene_to_image(&Scene::default(), viewport)?;
+        assert!(renderer.glass_pipelines.is_none());
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(32.), ScaledPixels(32.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Glass {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radius: ScaledPixels(0.),
+            bezel: ScaledPixels(0.),
+            refraction: ScaledPixels(0.),
+            rim: 0.,
+            tint: gpui::black(),
+            dispersion: 0.,
+            frost: 1.,
+            pad2: [0; 2],
+        });
+        scene.finish();
+        renderer.render_scene_to_image(&scene, viewport)?;
+        assert!(renderer.glass_pipelines.is_some());
+        assert!(renderer.glass_textures.is_empty());
         Ok(())
     }
 
