@@ -746,6 +746,11 @@ impl BoundsTree {
         self.search_stack.clear();
     }
 
+    /// The greatest assigned ordering, or zero for an empty tree.
+    pub fn max_order(&self) -> u32 {
+        self.max_leaf.map_or(0, |(_, key)| key.ordering())
+    }
+
     /// Inserts bounds of the given kind into the tree and returns its assigned
     /// ordering.
     ///

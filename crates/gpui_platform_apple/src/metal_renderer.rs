@@ -2,8 +2,8 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, Glass, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -25,7 +25,7 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
@@ -45,6 +45,9 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+
+/// Half through one-sixteenth resolution, then back up to half.
+const GLASS_BLUR_LEVELS: usize = 4;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -140,6 +143,12 @@ pub struct MetalRenderer {
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    glass_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    glass_downsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    glass_upsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    glass_textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    glass_textures_size: Size<DevicePixels>,
+    default_framebuffer_only: bool,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -363,6 +372,21 @@ impl MetalRenderer {
             false,
         )?;
 
+        let glass_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "glass",
+            "glass_vertex",
+            "glass_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let glass_downsample_pipeline_state =
+            build_glass_blur_pipeline_state(&device, &library, "glass_downsample_fragment")?;
+        let glass_upsample_pipeline_state =
+            build_glass_blur_pipeline_state(&device, &library, "glass_upsample_fragment")?;
+        let default_framebuffer_only = layer.as_ref().is_some_and(|layer| layer.framebufferOnly());
+
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
@@ -407,6 +431,12 @@ impl MetalRenderer {
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            glass_pipeline_state,
+            glass_downsample_pipeline_state,
+            glass_upsample_pipeline_state,
+            glass_textures: Vec::new(),
+            glass_textures_size: Size::default(),
+            default_framebuffer_only,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -475,6 +505,7 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
+        self.configure_glass_drawable(scene, &layer);
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
@@ -505,6 +536,13 @@ impl MetalRenderer {
         } else {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
+        }
+    }
+
+    fn configure_glass_drawable(&self, scene: &Scene, layer: &CAMetalLayer) {
+        let framebuffer_only = self.default_framebuffer_only && scene.glass.is_empty();
+        if layer.framebufferOnly() != framebuffer_only {
+            layer.setFramebufferOnly(framebuffer_only);
         }
     }
 
@@ -716,37 +754,27 @@ impl MetalRenderer {
             .commandBuffer()
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
-        let depth_texture = self.depth_texture_matching(texture)?;
-
-        let command_encoder = new_command_encoder_for_texture(
+        let preserve_depth = !scene.glass.is_empty();
+        let depth_texture = self.depth_texture_matching(texture, preserve_depth)?;
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
             texture,
             &depth_texture,
             viewport_size,
-            MTLClearColor {
+            depth_scale,
+            Some(MTLClearColor {
                 red: 0.,
                 green: 0.,
                 blue: 0.,
                 alpha,
-            },
+            }),
+            preserve_depth,
         )?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
-
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+        // Glass reads the color attachment. Each opaque pre-pass stops at
+        // the next glass batch so future quads cannot leak into that read.
+        let mut opaque_end = glass_quad_limit(scene, 0, 0);
+        self.draw_opaque_quads(0..opaque_end, instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
@@ -760,14 +788,15 @@ impl MetalRenderer {
                 let depth = quad_depth(quad_cursor, depth_scale) as f64;
                 (depth, depth)
             };
-            command_encoder.setViewport(MTLViewport {
+            let batch_viewport = MTLViewport {
                 originX: 0.0,
                 originY: 0.0,
                 width: i32::from(viewport_size.width) as f64,
                 height: i32::from(viewport_size.height) as f64,
                 znear,
                 zfar,
-            });
+            };
+            command_encoder.setViewport(batch_viewport);
 
             match batch {
                 PrimitiveBatch::Shadows(range) => {
@@ -822,6 +851,36 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                PrimitiveBatch::Glass(range) => {
+                    command_encoder.endEncoding();
+                    self.blur_for_glass(texture, viewport_size, &command_buffer)?;
+                    command_encoder = new_command_encoder_for_texture(
+                        &command_buffer,
+                        texture,
+                        &depth_texture,
+                        viewport_size,
+                        depth_scale,
+                        None,
+                        preserve_depth,
+                    )?;
+                    command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    command_encoder.setViewport(batch_viewport);
+                    self.draw_glass(
+                        range.clone(),
+                        viewport_size,
+                        instance_bindings,
+                        &command_encoder,
+                    );
+                    let next_opaque_end = glass_quad_limit(scene, range.end, opaque_end);
+                    command_encoder.setViewport(full_viewport(viewport_size));
+                    self.draw_opaque_quads(
+                        opaque_end..next_opaque_end,
+                        instance_bindings,
+                        &command_encoder,
+                    );
+                    command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    opaque_end = next_opaque_end;
+                }
             }
         }
 
@@ -830,13 +889,129 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
+    fn update_glass_textures(&mut self, size: Size<DevicePixels>) -> Result<()> {
+        if self.glass_textures_size == size && !self.glass_textures.is_empty() {
+            return Ok(());
+        }
+        let descriptor = MTLTextureDescriptor::new();
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let levels = (0..GLASS_BLUR_LEVELS).chain((0..GLASS_BLUR_LEVELS - 1).rev());
+        self.glass_textures = levels
+            .map(|level| {
+                let divisor = 2 << level;
+                // SAFETY: The 2D textures have positive dimensions bounded by the render target.
+                unsafe {
+                    descriptor.setWidth((size.width.0 / divisor).max(1) as usize);
+                    descriptor.setHeight((size.height.0 / divisor).max(1) as usize);
+                }
+                self.device
+                    .newTextureWithDescriptor(&descriptor)
+                    .context("allocating glass pyramid level")
+            })
+            .collect::<Result<_>>()?;
+        self.glass_textures_size = size;
+        Ok(())
+    }
+
+    fn blur_for_glass(
+        &mut self,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<()> {
+        self.update_glass_textures(viewport_size)?;
+        let mut source = texture;
+        for (index, target) in self.glass_textures.iter().enumerate() {
+            let pipeline = if index < GLASS_BLUR_LEVELS {
+                &self.glass_downsample_pipeline_state
+            } else {
+                &self.glass_upsample_pipeline_state
+            };
+            let descriptor = MTLRenderPassDescriptor::new();
+            // SAFETY: Index zero is within the render pass's color attachment array.
+            let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+            attachment.setTexture(Some(target));
+            attachment.setLoadAction(MTLLoadAction::DontCare);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            let encoder = command_buffer
+                .renderCommandEncoderWithDescriptor(&descriptor)
+                .context("creating glass blur encoder")?;
+            encoder.setRenderPipelineState(pipeline);
+            let half_texel = [0.5 / target.width() as f32, 0.5 / target.height() as f32];
+            // SAFETY: The sampled texture differs from the render target, Metal copies
+            // the two floats, and the vertex shader synthesizes a full-screen triangle.
+            unsafe {
+                encoder.setFragmentTexture_atIndex(Some(source), 0);
+                encoder.setFragmentBytes_length_atIndex(
+                    ptr::NonNull::from(&half_texel).cast(),
+                    mem::size_of_val(&half_texel),
+                    0,
+                );
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            encoder.endEncoding();
+            source = target;
+        }
+        Ok(())
+    }
+
+    fn draw_glass(
+        &self,
+        range: Range<usize>,
+        viewport_size: Size<DevicePixels>,
+        instance_bindings: &InstanceBindings,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        let Some(blurred) = self.glass_textures.last() else {
+            return;
+        };
+        encoder.setRenderPipelineState(&self.glass_pipeline_state);
+        let glass = &instance_bindings.glass;
+        // SAFETY: The range indexes the uploaded glass instances. Metal retains
+        // the buffer and texture and copies the viewport dimensions.
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(
+                Some(&glass.buffer),
+                glass.offset,
+                GlassInputIndex::Glass as usize,
+            );
+            encoder.setFragmentBuffer_offset_atIndex(
+                Some(&glass.buffer),
+                glass.offset,
+                GlassInputIndex::Glass as usize,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                GlassInputIndex::ViewportSize as usize,
+            );
+            encoder.setFragmentTexture_atIndex(Some(blurred), GlassInputIndex::Blurred as usize);
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                range.len(),
+                range.start,
+            );
+        }
+    }
+
     fn depth_texture_matching(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
+        preserve_depth: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let storage_mode = if self.is_apple_gpu && !preserve_depth {
+            MTLStorageMode::Memoryless
+        } else {
+            MTLStorageMode::Private
+        };
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.width() == target.width()
             && depth_texture.height() == target.height()
+            && depth_texture.storageMode() == storage_mode
         {
             return Ok(depth_texture.clone());
         }
@@ -848,13 +1023,7 @@ impl MetalRenderer {
         }
         descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
         descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        // The depth buffer never leaves its render pass, so Apple GPUs can keep
-        // it in tile memory without allocating any backing store.
-        descriptor.setStorageMode(if self.is_apple_gpu {
-            MTLStorageMode::Memoryless
-        } else {
-            MTLStorageMode::Private
-        });
+        descriptor.setStorageMode(storage_mode);
         let depth_texture = self
             .device
             .newTextureWithDescriptor(&descriptor)
@@ -865,14 +1034,14 @@ impl MetalRenderer {
 
     fn draw_opaque_quads(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        let quad_count_value = quads.end as u32;
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -893,7 +1062,7 @@ impl MetalRenderer {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
+                quads.len(),
                 0,
             );
         }
@@ -1285,12 +1454,35 @@ impl MetalRenderer {
     }
 }
 
+fn glass_quad_limit(scene: &Scene, glass_start: usize, quad_start: usize) -> usize {
+    match scene.glass.get(glass_start) {
+        // Quads sort before glass at the same scene order.
+        Some(glass) => {
+            quad_start + scene.quads[quad_start..].partition_point(|quad| quad.order <= glass.order)
+        }
+        None => scene.quads.len(),
+    }
+}
+
+fn full_viewport(viewport_size: Size<DevicePixels>) -> MTLViewport {
+    MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: i32::from(viewport_size.width) as f64,
+        height: i32::from(viewport_size.height) as f64,
+        znear: 0.0,
+        zfar: 1.0,
+    }
+}
+
 fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    depth_scale: f32,
+    clear_color: Option<MTLClearColor>,
+    preserve_depth: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1299,29 +1491,45 @@ fn new_command_encoder_for_texture(
             .colorAttachments()
             .objectAtIndexedSubscript(0)
     };
+    let load_action = if clear_color.is_some() {
+        MTLLoadAction::Clear
+    } else {
+        MTLLoadAction::Load
+    };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    color_attachment.setLoadAction(load_action);
+    if let Some(clear_color) = clear_color {
+        color_attachment.setClearColor(clear_color);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
-    depth_attachment.setLoadAction(MTLLoadAction::Clear);
+    depth_attachment.setLoadAction(load_action);
     depth_attachment.setClearDepth(0.0);
-    // The depth buffer is only needed within this pass.
-    depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+    depth_attachment.setStoreAction(if preserve_depth {
+        MTLStoreAction::Store
+    } else {
+        MTLStoreAction::DontCare
+    });
 
     let command_encoder = command_buffer
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
         .context("creating render command encoder")?;
-    command_encoder.setViewport(MTLViewport {
-        originX: 0.0,
-        originY: 0.0,
-        width: i32::from(viewport_size.width) as f64,
-        height: i32::from(viewport_size.height) as f64,
-        znear: 0.0,
-        zfar: 1.0,
-    });
+    command_encoder.setViewport(full_viewport(viewport_size));
+    // SAFETY: Metal copies the viewport and depth scale into their shader slots.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&viewport_size).cast(),
+            mem::size_of_val(&viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&depth_scale).cast(),
+            mem::size_of_val(&depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
+    }
     Ok(command_encoder)
 }
 
@@ -1355,6 +1563,28 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     }
 
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
+}
+
+fn build_glass_blur_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    fragment_name: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex = library
+        .newFunctionWithName(&NSString::from_str("glass_blur_vertex"))
+        .context("locating glass blur vertex function")?;
+    let fragment = library
+        .newFunctionWithName(&NSString::from_str(fragment_name))
+        .with_context(|| format!("locating {fragment_name}"))?;
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setVertexFunction(Some(&vertex));
+    descriptor.setFragmentFunction(Some(&fragment));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {fragment_name} pipeline"))
 }
 
 fn build_pipeline_state(
@@ -1413,6 +1643,7 @@ struct InstanceBinding {
 }
 
 struct InstanceBindings {
+    glass: InstanceBinding,
     quads: InstanceBinding,
     path_tiles: InstanceBinding,
     path_curves: InstanceBinding,
@@ -1433,6 +1664,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
     Ok(InstanceBindings {
+        glass: writer.write(&scene.glass)?,
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,
@@ -1602,6 +1834,13 @@ enum GlobalInputIndex {
 #[repr(C)]
 enum ShadowInputIndex {
     Shadows = 2,
+}
+
+#[repr(C)]
+enum GlassInputIndex {
+    Glass = 2,
+    ViewportSize = 0,
+    Blurred = 3,
 }
 
 #[repr(C)]
