@@ -44,6 +44,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui: Build synthetic accessibility subtrees and inspect accessibility updates in window tests.
 
+- gpui: Add `Window::resize_with_next_frame` to present a programmatic resize and its new frame together on macOS.
+
 ### Changed
 
 ### Fixed

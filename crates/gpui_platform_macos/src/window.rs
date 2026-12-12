@@ -677,6 +677,8 @@ struct MacWindowState {
     // construction are not queued for delivery to a callback registered later.
     last_visibility: Option<WindowVisibility>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    next_frame_size: Option<Size<Pixels>>,
+    restore_resize_redraw: Option<Box<dyn FnOnce()>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
     should_close_callback: Option<Box<dyn FnMut() -> bool>>,
@@ -992,6 +994,26 @@ impl MacWindowState {
         size(px(width as f32), px(height as f32))
     }
 
+    fn take_next_frame(&mut self) -> Option<NSRect> {
+        let size = self.next_frame_size.take()?;
+        let window = self.native_window();
+        let frame = window.frame();
+        let mut content = window.contentRectForFrameRect(frame);
+        let width = f64::from(size.width.as_f32());
+        let height = f64::from(size.height.as_f32());
+        let tolerance = 0.5 / f64::from(self.scale_factor());
+        if (content.size.width - width).abs() < tolerance
+            && (content.size.height - height).abs() < tolerance
+        {
+            return None;
+        }
+
+        // AppKit measures from the bottom edge.
+        content.origin.y += content.size.height - height;
+        content.size = NSSize::new(width, height);
+        Some(window.frameRectForContentRect(content))
+    }
+
     fn scale_factor(&self) -> f32 {
         get_scale_factor(self.native_window)
     }
@@ -1192,6 +1214,8 @@ impl MacWindow {
                     visibility_callback: None,
                     last_visibility: None,
                     resize_callback: None,
+                    next_frame_size: None,
+                    restore_resize_redraw: None,
                     moved_callback: None,
                     display_changed_callback: None,
                     should_close_callback: None,
@@ -1568,6 +1592,18 @@ impl PlatformWindow for MacWindow {
                 })
             })
             .detach();
+    }
+
+    fn resize_with_next_frame(&mut self, size: Size<Pixels>) {
+        self.0.lock().next_frame_size = Some(size);
+    }
+
+    fn next_frame_resize(&self) -> Option<Box<dyn FnOnce() -> bool>> {
+        if self.0.lock().next_frame_size.is_none() {
+            return None;
+        }
+        let state = self.0.clone();
+        Some(Box::new(move || begin_frame_resize(&state)))
     }
 
     fn merge_all_windows(&self) {
@@ -3584,19 +3620,21 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                lock.renderer.set_presents_with_transaction(true);
+            if let Some(callback) = lock.request_frame_callback.take() {
                 lock.stop_display_link();
                 drop(lock);
-                callback(RequestFrameOptions {
-                    signal_at,
-                    signal_source: FrameRequestSource::NativeCallback,
-                    ..Default::default()
-                });
+                run_frame(
+                    &window_state,
+                    callback,
+                    true,
+                    RequestFrameOptions {
+                        signal_at,
+                        signal_source: FrameRequestSource::NativeCallback,
+                        ..Default::default()
+                    },
+                );
 
                 let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
-                lock.renderer.set_presents_with_transaction(false);
                 lock.start_display_link();
             }
         } else {
@@ -3714,19 +3752,21 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    if let Some(mut callback) = lock.request_frame_callback.take() {
-        lock.renderer.set_presents_with_transaction(true);
+    if let Some(callback) = lock.request_frame_callback.take() {
         lock.stop_display_link();
         drop(lock);
-        callback(RequestFrameOptions {
-            signal_at,
-            signal_source: FrameRequestSource::NativeCallback,
-            ..Default::default()
-        });
+        run_frame(
+            &window_state,
+            callback,
+            true,
+            RequestFrameOptions {
+                signal_at,
+                signal_source: FrameRequestSource::NativeCallback,
+                ..Default::default()
+            },
+        );
 
         let mut lock = window_state.lock();
-        lock.request_frame_callback = Some(callback);
-        lock.renderer.set_presents_with_transaction(false);
         lock.start_display_link();
         drop(lock);
         native_views::check_pointer_after_frame(&window_state);
@@ -3738,7 +3778,7 @@ extern "C" fn step(view: *mut c_void) {
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
 
-    if let Some(mut callback) = lock.request_frame_callback.take() {
+    if let Some(callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
             _ => None,
@@ -3748,12 +3788,16 @@ extern "C" fn step(view: *mut c_void) {
             |(at, source)| (Some(at), source),
         );
         drop(lock);
-        callback(RequestFrameOptions {
-            signal_at,
-            signal_source,
-            ..Default::default()
-        });
-        window_state.lock().request_frame_callback = Some(callback);
+        run_frame(
+            &window_state,
+            callback,
+            false,
+            RequestFrameOptions {
+                signal_at,
+                signal_source,
+                ..Default::default()
+            },
+        );
         native_views::check_pointer_after_frame(&window_state);
     }
 }
@@ -3765,17 +3809,21 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     };
     let frames = frames.clone();
-    let Some(mut callback) = lock.request_frame_callback.take() else {
+    let Some(callback) = lock.request_frame_callback.take() else {
         return;
     };
     drop(lock);
     frames.begin_frame();
-    callback(RequestFrameOptions {
-        signal_at,
-        signal_source: FrameRequestSource::NativeCallback,
-        ..Default::default()
-    });
-    window_state.lock().request_frame_callback = Some(callback);
+    run_frame(
+        window_state,
+        callback,
+        false,
+        RequestFrameOptions {
+            signal_at,
+            signal_source: FrameRequestSource::NativeCallback,
+            ..Default::default()
+        },
+    );
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
 }
@@ -3794,18 +3842,113 @@ fn draw_after_input(this: &AnyObject) {
         return;
     }
     let view_link = view_link.clone();
-    let Some(mut callback) = lock.request_frame_callback.take() else {
+    let Some(callback) = lock.request_frame_callback.take() else {
         return;
     };
     drop(lock);
     view_link.clear_pending_wake();
-    callback(RequestFrameOptions {
-        signal_at,
-        signal_source: FrameRequestSource::LocalSchedule,
-        ..Default::default()
-    });
-    window_state.lock().request_frame_callback = Some(callback);
+    run_frame(
+        &window_state,
+        callback,
+        false,
+        RequestFrameOptions {
+            signal_at,
+            signal_source: FrameRequestSource::LocalSchedule,
+            ..Default::default()
+        },
+    );
     native_views::check_pointer_after_frame(&window_state);
+}
+
+/// All frame sources take the callback out of the window before entering GPUI.
+fn run_frame(
+    state: &Rc<Mutex<MacWindowState>>,
+    mut callback: Box<dyn FnMut(RequestFrameOptions)>,
+    transactional: bool,
+    mut options: RequestFrameOptions,
+) {
+    if transactional {
+        present_with_transaction(state);
+    }
+    options.require_presentation |= state.lock().renderer.needs_present_again();
+    callback(options);
+    end_frame_resize(state);
+
+    let mut lock = state.lock();
+    lock.renderer.set_presents_with_transaction(false);
+    lock.request_frame_callback = Some(callback);
+    if lock.renderer.needs_present_again()
+        && let FrameSource::View(frames) = &lock.frame_source
+    {
+        frames.wake();
+    }
+}
+
+fn present_with_transaction(state: &Rc<Mutex<MacWindowState>>) {
+    let lock = state.lock();
+    if lock.renderer.presents_with_transaction() {
+        return;
+    }
+    let finished = lock.renderer.frames_finished();
+    drop(lock);
+    finished.wait();
+    state.lock().renderer.set_presents_with_transaction(true);
+}
+
+/// Called after next-frame callbacks and outside the App borrow. Leave the transaction open
+/// through the draw and present, including the layout of AppKit's other views.
+fn begin_frame_resize(state: &Rc<Mutex<MacWindowState>>) -> bool {
+    let mut lock = state.lock();
+    let Some(frame) = lock.take_next_frame() else {
+        return false;
+    };
+    let window = lock.native_window().retain();
+    // SAFETY: The window state owns a live instance of the GPUI NSView subclass.
+    let view = unsafe { lock.native_view.cast::<NSView>().as_ref() }.retain();
+    drop(lock);
+    present_with_transaction(state);
+
+    let redraw_policy = view.layerContentsRedrawPolicy();
+    let layer = view.layer();
+    let redraw_on_bounds_change = layer.as_ref().is_some_and(|layer| {
+        let redraw = layer.needsDisplayOnBoundsChange();
+        layer.setNeedsDisplayOnBoundsChange(false);
+        redraw
+    });
+    // AppKit can display during commit, where a redundant GPUI draw can stall on nextDrawable.
+    view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
+    let restore_window = window.clone();
+    let mut lock = state.lock();
+    lock.restore_resize_redraw = Some(Box::new(move || {
+        if restore_window.hasShadow() {
+            restore_window.invalidateShadow();
+        }
+        view.setLayerContentsRedrawPolicy(redraw_policy);
+        if let Some(layer) = layer {
+            layer.setNeedsDisplayOnBoundsChange(redraw_on_bounds_change);
+        }
+    }));
+    lock.renderer.set_completes_before_present(true);
+    drop(lock);
+    // SAFETY: CATransaction's thread-local transaction starts here on the main thread.
+    unsafe {
+        let _: () = msg_send![class!(CATransaction), begin];
+    }
+    window.setFrame_display(frame, true);
+    true
+}
+
+/// Commit after GPUI presents and restore the view's normal AppKit redraw policy.
+fn end_frame_resize(state: &Rc<Mutex<MacWindowState>>) {
+    let restore_redraw = state.lock().restore_resize_redraw.take();
+    if let Some(restore_redraw) = restore_redraw {
+        // SAFETY: begin_frame_resize opened this transaction on the same thread.
+        unsafe {
+            let _: () = msg_send![class!(CATransaction), commit];
+        }
+        restore_redraw();
+        state.lock().renderer.set_completes_before_present(false);
+    }
 }
 
 extern "C" fn valid_attributes_for_marked_text(_: &AnyObject, _: Sel) -> *mut AnyObject {
