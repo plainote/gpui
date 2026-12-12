@@ -32,11 +32,19 @@ use objc2_metal::{
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{
+    cell::Cell,
+    mem::{self, MaybeUninit},
+    ops::Range,
+    ptr::{self, NonNull},
+    slice,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -48,6 +56,8 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Half through one-sixteenth resolution, then back up to half.
 const GLASS_BLUR_LEVELS: usize = 4;
+/// The longest the renderer waits for GPU completion before proceeding.
+const GPU_WAIT: Duration = Duration::from_millis(50);
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -120,12 +130,120 @@ impl InstanceBufferPool {
     }
 }
 
+/// Frames presented on their own, outside a Core Animation transaction. Each reaches the
+/// layer from its command buffer's scheduled handler, on a Metal thread, and the screen once
+/// the GPU finishes it, so one committed before a transactional present could land after it,
+/// at the window's old size. A switch to transactional presents waits for them first
+/// (`FramesFinished`); one that still comes due while the layer is transactional, or after a
+/// transactional present (each starts an epoch), is dropped, under the lock.
+#[derive(Default)]
+struct AsyncPresents {
+    state: Mutex<AsyncPresentState>,
+    completion: Mutex<FrameCompletion>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct FrameCompletion {
+    finished: u64,
+    timeouts: u64,
+}
+
+#[derive(Default)]
+struct AsyncPresentState {
+    epoch: u64,
+    transactional: bool,
+    /// The epoch of a frame dropped while the layer was transactional, before a transactional
+    /// present superseded it: it may have been the newest picture.
+    dropped_newest: Option<u64>,
+}
+
+impl AsyncPresentState {
+    /// A frame presented on its own in `epoch` comes due: whether to present it now.
+    fn due(&mut self, epoch: u64) -> bool {
+        if !self.transactional && self.epoch == epoch {
+            return true;
+        }
+        if self.epoch == epoch {
+            self.dropped_newest = Some(epoch);
+        }
+        log::debug!("dropped a frame presented too late");
+        false
+    }
+
+    /// The layer stops presenting with the transaction: whether a frame dropped meanwhile
+    /// was the newest picture, so the last scene must be presented again.
+    fn end_transactional(&mut self) -> bool {
+        self.transactional = false;
+        self.dropped_newest.take() == Some(self.epoch)
+    }
+}
+
+#[cfg(test)]
+mod async_present_tests {
+    use super::AsyncPresentState;
+
+    #[test]
+    fn a_dropped_frame_presents_again_unless_a_transactional_present_superseded_it() {
+        let mut state = AsyncPresentState::default();
+        assert!(state.due(0));
+        state.transactional = true;
+        assert!(!state.due(0), "due while transactional: dropped");
+        assert!(
+            state.end_transactional(),
+            "nothing newer presented: present again"
+        );
+        state.transactional = true;
+        assert!(!state.due(0));
+        state.epoch += 1; // a transactional present
+        assert!(!state.end_transactional(), "superseded");
+        assert!(!state.due(0), "an older epoch: dropped");
+        assert!(!state.end_transactional());
+        assert!(state.due(1));
+    }
+}
+
+/// Waits until the frames counted so far have finished on the GPU.
+pub struct FramesFinished {
+    presents: Arc<AsyncPresents>,
+    counted: u64,
+}
+
+impl FramesFinished {
+    /// Blocks for at most `GPU_WAIT`; call it without the window's lock.
+    pub fn wait(self) -> bool {
+        let deadline = Instant::now() + GPU_WAIT;
+        let mut state = self.presents.completion.lock();
+        while state.finished < self.counted {
+            if self
+                .presents
+                .finished
+                .wait_until(&mut state, deadline)
+                .timed_out()
+                && state.finished < self.counted
+            {
+                state.timeouts += 1;
+                log::warn!(
+                    "frames unfinished after {GPU_WAIT:?} ({} times)",
+                    state.timeouts
+                );
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
     presents_with_transaction: bool,
+    async_presents: Arc<AsyncPresents>,
+    counted: u64,
+    completes_before_present: bool,
+    present_again: bool,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
@@ -414,6 +532,10 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
+            async_presents: Arc::default(),
+            counted: 0,
+            completes_before_present: false,
+            present_again: false,
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -464,11 +586,51 @@ impl MetalRenderer {
         self.presents_with_transaction
     }
 
-    pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
-        self.presents_with_transaction = presents_with_transaction;
-        if let Some(layer) = &self.layer {
-            layer.setPresentsWithTransaction(presents_with_transaction);
+    pub fn set_presents_with_transaction(&mut self, enabled: bool) {
+        if enabled == self.presents_with_transaction {
+            return;
         }
+        if enabled {
+            self.async_presents.state.lock().transactional = true;
+        }
+        self.presents_with_transaction = enabled;
+        if let Some(layer) = &self.layer {
+            layer.setPresentsWithTransaction(enabled);
+        }
+        if !enabled {
+            self.present_again |= self.async_presents.state.lock().end_transactional();
+        }
+    }
+
+    pub fn needs_present_again(&self) -> bool {
+        self.present_again
+    }
+
+    pub fn take_present_again(&mut self) -> bool {
+        std::mem::take(&mut self.present_again)
+    }
+
+    pub fn frames_finished(&self) -> FramesFinished {
+        FramesFinished {
+            presents: self.async_presents.clone(),
+            counted: self.counted,
+        }
+    }
+
+    fn count(&mut self, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+        let presents = self.async_presents.clone();
+        let finished = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            presents.completion.lock().finished += 1;
+            presents.finished.notify_all();
+        });
+        // SAFETY: Metal copies the block. Its captured state is thread-safe, and the
+        // block does not access the command buffer supplied by Metal.
+        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&finished)) };
+        self.counted += 1;
+    }
+
+    pub fn set_completes_before_present(&mut self, completes: bool) {
+        self.completes_before_present = completes;
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
@@ -489,6 +651,14 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_with_resize_extent(scene, None);
+    }
+
+    pub fn draw_with_resize_extent(
+        &mut self,
+        scene: &Scene,
+        resize_extent: Option<Size<DevicePixels>>,
+    ) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -521,7 +691,19 @@ impl MetalRenderer {
             (texture.height() as i32).into(),
         );
 
-        let command_buffer = match self.render_frame(scene, &drawable.texture(), viewport_size) {
+        if let Some(expected) = resize_extent {
+            let layer_size = layer.drawableSize();
+            if viewport_size != expected
+                || layer_size.width != f64::from(expected.width.0)
+                || layer_size.height != f64::from(expected.height.0)
+            {
+                log::debug!(
+                    "resize extent mismatch: viewport {expected:?}, layer {layer_size:?}, drawable {viewport_size:?}"
+                );
+            }
+        }
+
+        let command_buffer = match self.render_frame(scene, &texture, viewport_size) {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
@@ -529,12 +711,32 @@ impl MetalRenderer {
             }
         };
 
+        self.present_again = false;
         if self.presents_with_transaction {
+            if self.completes_before_present {
+                self.count(&command_buffer);
+            }
             command_buffer.commit();
-            command_buffer.waitUntilScheduled();
+            // Completion already implies scheduling. After a completion timeout, or
+            // on an explicit native draw, preserve the original scheduling wait.
+            if !self.completes_before_present || !self.frames_finished().wait() {
+                command_buffer.waitUntilScheduled();
+            }
             drawable.present();
+            self.async_presents.state.lock().epoch += 1;
         } else {
-            command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            let presents = self.async_presents.clone();
+            let epoch = presents.state.lock().epoch;
+            let present = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let mut state = presents.state.lock();
+                if state.due(epoch) {
+                    drawable.present();
+                }
+            });
+            // SAFETY: Metal copies the block. The retained drawable is used only for
+            // Metal's scheduled presentation, serialized with presentation mode changes.
+            unsafe { command_buffer.addScheduledHandler(RcBlock::as_ptr(&present)) };
+            self.count(&command_buffer);
             command_buffer.commit();
         }
     }
