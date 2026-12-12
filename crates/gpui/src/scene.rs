@@ -183,41 +183,46 @@ impl Scene {
     /// view erases what was drawn before it, and glass samples those pixels.
     /// Split the layer around each of these primitives to preserve that ordering.
     fn insert_layer_around_compositing_boundaries(&mut self, layer: Layer) {
-        let mut part = Vec::new();
+        let mut part = SmallVec::<[usize; 8]>::new();
         for index in layer.primitives.into_iter().flatten() {
             let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
                 continue;
             };
-            let primitive = primitive.clone();
-            if matches!(
-                primitive.kind(),
-                PrimitiveKind::NativeView | PrimitiveKind::Glass
-            ) {
-                self.insert_layer_part(std::mem::take(&mut part));
-                self.insert_layer_part(vec![primitive]);
+            let kind = primitive.kind();
+            if matches!(kind, PrimitiveKind::NativeView | PrimitiveKind::Glass) {
+                let primitive = primitive.clone();
+                self.insert_layer_part(&part);
+                part.clear();
+                let order =
+                    self.assign_order(primitive.clipped_bounds(), kind, kind.max_shared_kind());
+                self.push_primitive(primitive, order);
             } else {
-                part.push(primitive);
+                part.push(index);
             }
         }
-        self.insert_layer_part(part);
+        self.insert_layer_part(&part);
     }
 
-    fn insert_layer_part(&mut self, primitives: Vec<Primitive>) {
-        let Some(first) = primitives.first() else {
-            return;
-        };
-        let mut bounds = first.clipped_bounds();
+    fn insert_layer_part(&mut self, indices: &[usize]) {
+        let mut bounds: Option<Bounds<ScaledPixels>> = None;
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in &primitives {
-            let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
-            max_kind = max_kind.max(kind);
-            max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
+        for &index in indices {
+            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
+                let kind = primitive.kind();
+                let clipped = primitive.clipped_bounds();
+                bounds = Some(bounds.map_or(clipped, |bounds| bounds.join(&clipped)));
+                max_kind = max_kind.max(kind);
+                max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
+            }
         }
-        let order = self.assign_order(bounds, max_kind, max_shared_kind);
-        for primitive in primitives {
-            self.push_primitive(primitive, order);
+        if let Some(bounds) = bounds {
+            let order = self.assign_order(bounds, max_kind, max_shared_kind);
+            for &index in indices {
+                if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
+                    self.push_primitive(primitive.clone(), order);
+                }
+            }
         }
     }
 
@@ -423,20 +428,27 @@ impl Scene {
         allow(dead_code)
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
-        self.batches_impl(None)
+        self.batches_impl(None, true)
     }
 
-    /// Batches for a renderer using the Metal Kawase pyramid and hub unions.
+    /// Batches for the Metal pyramid and hub unions. Pass no viewport to draw
+    /// flat tints in the same order without tracking backdrop reuse.
     pub fn batches_with_glass_viewport(
         &self,
-        viewport: Size<DevicePixels>,
+        viewport: Option<Size<DevicePixels>>,
     ) -> impl Iterator<Item = PrimitiveBatch> + '_ {
-        self.batches_impl(Some(viewport))
+        self.batches_impl(viewport, viewport.is_some())
+    }
+
+    /// Batches for callers that only need draw order, such as flat-tint renderers.
+    pub fn batches_without_glass_reuse(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        self.batches_impl(None, false)
     }
 
     fn batches_impl(
         &self,
         glass_viewport: Option<Size<DevicePixels>>,
+        track_glass_reuse: bool,
     ) -> impl Iterator<Item = PrimitiveBatch> + '_ {
         BatchIterator {
             shadows_start: 0,
@@ -461,6 +473,7 @@ impl Scene {
             glass_iter: self.glass.iter().peekable(),
             scene: self,
             glass_viewport,
+            track_glass_reuse,
             glass_blur_radius: None,
             blurred: false,
             drawn: Vec::new(),
@@ -672,6 +685,7 @@ struct BatchIterator<'a> {
     scene: &'a Scene,
     glass_viewport: Option<Size<DevicePixels>>,
     glass_blur_radius: Option<ScaledPixels>,
+    track_glass_reuse: bool,
     /// Whether an earlier batch established a blur checkpoint.
     blurred: bool,
     /// What has been drawn since that checkpoint, while glass is still to come.
@@ -684,6 +698,9 @@ impl<'a> Iterator for BatchIterator<'a> {
     /// Reuse the pyramid if no intervening draw intersects the sampling footprint.
     fn next(&mut self) -> Option<Self::Item> {
         let batch = self.next_batch()?;
+        if !self.track_glass_reuse {
+            return Some(batch);
+        }
         let scene = self.scene;
         let visible = |bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
             bounds.intersect(&mask.bounds)
@@ -698,12 +715,16 @@ impl<'a> Iterator for BatchIterator<'a> {
                 let blur_radius = *self
                     .glass_blur_radius
                     .get_or_insert_with(|| glass_blur_radius(self.glass_viewport));
-                let include_members = self.glass_viewport.is_none();
+                let standalone_members = if self.glass_viewport.is_none() {
+                    glass
+                } else {
+                    &[]
+                };
                 let writes = || {
                     Glass::visible_shapes(glass).chain(
                         // Other backends can draw the members independently.
-                        glass.iter().filter_map(|shape| {
-                            if !include_members || shape.group() == 0 {
+                        standalone_members.iter().filter_map(|shape| {
+                            if shape.group() == 0 {
                                 return None;
                             }
                             let bounds = visible(&shape.bounds, &shape.content_mask);
@@ -720,7 +741,9 @@ impl<'a> Iterator for BatchIterator<'a> {
                     self.blurred = true;
                     self.drawn.clear();
                 }
-                self.drawn.extend(writes().map(|(_, bounds)| bounds));
+                if self.glass_iter.peek().is_some() {
+                    self.drawn.extend(writes().map(|(_, bounds)| bounds));
+                }
                 Some(PrimitiveBatch::Glass { range, blur })
             }
             batch => {
@@ -1964,7 +1987,10 @@ mod glass_tests {
 
     fn blurs(scene: &Scene) -> Vec<bool> {
         scene
-            .batches()
+            .batches_with_glass_viewport(Some(Size {
+                width: DevicePixels(1000),
+                height: DevicePixels(1000),
+            }))
             .filter_map(|batch| match batch {
                 PrimitiveBatch::Glass { blur, .. } => Some(blur),
                 _ => None,
@@ -2051,6 +2077,30 @@ mod glass_tests {
         });
         scene.finish();
         assert_eq!(blurs(&scene), [true, true]);
+    }
+
+    #[test]
+    fn glass_tint_batches_keep_draw_order_without_tracking_reuse() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(glass(rect(0., 0., 40., 40.)));
+        scene.insert_primitive(quad(rect(600., 0., 10., 10.)));
+        scene.insert_primitive(glass(rect(400., 0., 40., 40.)));
+        scene.pop_layer();
+        scene.finish();
+
+        assert_eq!(blurs(&scene), [true, false]);
+        let mut batches = scene.batches_without_glass_reuse();
+        assert!(matches!(
+            batches.next(),
+            Some(PrimitiveBatch::Glass { range, blur: true }) if range == (0..1)
+        ));
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(range)) if range == (0..1)));
+        assert!(matches!(
+            batches.next(),
+            Some(PrimitiveBatch::Glass { range, blur: true }) if range == (1..2)
+        ));
+        assert!(batches.next().is_none());
     }
 
     #[test]

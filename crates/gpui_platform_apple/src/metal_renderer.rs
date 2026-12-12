@@ -814,7 +814,8 @@ impl MetalRenderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches_with_glass_viewport(viewport_size) {
+        let glass_viewport = cfg!(target_os = "macos").then_some(viewport_size);
+        for batch in scene.batches_with_glass_viewport(glass_viewport) {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_))

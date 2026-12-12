@@ -449,7 +449,7 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
+        for batch in scene.batches_without_glass_reuse() {
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));

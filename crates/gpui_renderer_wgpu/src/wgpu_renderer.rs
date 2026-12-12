@@ -1473,7 +1473,7 @@ impl WgpuRendererCore {
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
-            for batch in scene.batches() {
+            for batch in scene.batches_without_glass_reuse() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 let (minimum_depth, maximum_depth) = if matches!(
@@ -1680,7 +1680,7 @@ impl WgpuRendererCore {
 
     fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
         let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
-        for batch in scene.batches() {
+        for batch in scene.batches_without_glass_reuse() {
             let texture_id = match batch {
                 PrimitiveBatch::MonochromeSprites { texture_id, .. }
                 | PrimitiveBatch::SubpixelSprites { texture_id, .. }
