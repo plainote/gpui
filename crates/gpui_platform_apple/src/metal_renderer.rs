@@ -16,18 +16,16 @@ use objc2_core_video::{
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSRange, NSString};
-#[cfg(any(test, feature = "bench-support"))]
-use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -42,7 +40,7 @@ use std::{
     ops::Range,
     ptr::{self, NonNull},
     slice,
-    sync::Arc,
+    sync::{Arc, mpsc::sync_channel},
     time::{Duration, Instant},
 };
 
@@ -54,7 +52,7 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
-/// The longest the renderer waits for GPU completion before proceeding.
+/// The shared budget for a transactional frame's ordering waits.
 const GPU_WAIT: Duration = Duration::from_millis(50);
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
@@ -137,18 +135,17 @@ impl InstanceBufferPool {
 #[derive(Default)]
 struct AsyncPresents {
     state: Mutex<AsyncPresentState>,
-    finished: Condvar,
+    finished: Mutex<u64>,
+    completion: Condvar,
 }
 
 #[derive(Default)]
 struct AsyncPresentState {
-    finished: u64,
     epoch: u64,
     transactional: bool,
     /// The epoch of a frame dropped while the layer was transactional, before a transactional
     /// present superseded it: it may have been the newest picture.
     dropped_newest: Option<u64>,
-    timeouts: u64,
 }
 
 impl AsyncPresentState {
@@ -160,7 +157,6 @@ impl AsyncPresentState {
         if self.epoch == epoch {
             self.dropped_newest = Some(epoch);
         }
-        log::debug!("dropped a frame presented too late");
         false
     }
 
@@ -203,26 +199,26 @@ pub struct FramesFinished {
 }
 
 impl FramesFinished {
-    /// Blocks for at most `GPU_WAIT`; call it without the window's lock.
-    pub fn wait(self) {
-        let deadline = Instant::now() + GPU_WAIT;
-        let mut state = self.presents.state.lock();
-        while state.finished < self.counted {
+    pub fn wait(self, deadline: Instant) -> bool {
+        // The scheduled handler can be inside drawable.present() with the presentation
+        // lock held. Only completion counters use this lock.
+        let Some(mut finished) = self.presents.finished.try_lock_until(deadline) else {
+            log::warn!("frames unfinished after {GPU_WAIT:?}");
+            return false;
+        };
+        while *finished < self.counted {
             if self
                 .presents
-                .finished
-                .wait_until(&mut state, deadline)
+                .completion
+                .wait_until(&mut finished, deadline)
                 .timed_out()
-                && state.finished < self.counted
+                && *finished < self.counted
             {
-                state.timeouts += 1;
-                log::warn!(
-                    "frames unfinished after {GPU_WAIT:?} ({} times)",
-                    state.timeouts
-                );
-                return;
+                log::warn!("frames unfinished after {GPU_WAIT:?}");
+                return false;
             }
         }
+        true
     }
 }
 
@@ -231,10 +227,10 @@ pub struct MetalRenderer {
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
-    presents_with_transaction: bool,
+    transaction_deadline: Option<Instant>,
     async_presents: Arc<AsyncPresents>,
     counted: u64,
-    completes_before_present: bool,
+    present_epoch: u64,
     present_again: bool,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
@@ -502,10 +498,10 @@ impl MetalRenderer {
         Ok(Self {
             device,
             layer,
-            presents_with_transaction: false,
+            transaction_deadline: None,
             async_presents: Arc::default(),
             counted: 0,
-            completes_before_present: false,
+            present_epoch: 0,
             present_again: false,
             is_apple_gpu,
             is_unified_memory,
@@ -548,27 +544,50 @@ impl MetalRenderer {
     }
 
     pub fn presents_with_transaction(&self) -> bool {
-        self.presents_with_transaction
+        self.transaction_deadline.is_some()
     }
 
-    pub fn set_presents_with_transaction(&mut self, enabled: bool) {
-        if enabled == self.presents_with_transaction {
+    pub fn transaction_deadline(&self) -> Option<Instant> {
+        self.transaction_deadline
+    }
+
+    pub fn new_transaction_deadline() -> Instant {
+        Instant::now() + GPU_WAIT
+    }
+
+    pub fn begin_transactional_present(&mut self, deadline: Instant) -> bool {
+        let Some(mut state) = self.async_presents.state.try_lock_until(deadline) else {
+            log::warn!("presentation mode switch unfinished after {GPU_WAIT:?}");
+            return false;
+        };
+        if Instant::now() >= deadline {
+            return false;
+        }
+        state.transactional = true;
+        drop(state);
+        self.transaction_deadline = Some(deadline);
+        if let Some(layer) = &self.layer {
+            layer.setPresentsWithTransaction(true);
+        }
+        true
+    }
+
+    pub fn end_transactional_present(&mut self) {
+        if self.transaction_deadline.take().is_none() {
             return;
         }
-        if enabled {
-            self.async_presents.state.lock().transactional = true;
-        }
-        self.presents_with_transaction = enabled;
         if let Some(layer) = &self.layer {
-            layer.setPresentsWithTransaction(enabled);
+            layer.setPresentsWithTransaction(false);
         }
-        if !enabled {
-            self.present_again |= self.async_presents.state.lock().end_transactional();
-        }
+        self.present_again |= self.async_presents.state.lock().end_transactional();
     }
 
     pub fn needs_present_again(&self) -> bool {
         self.present_again
+    }
+
+    pub fn request_present_again(&mut self) {
+        self.present_again = true;
     }
 
     pub fn frames_finished(&self) -> FramesFinished {
@@ -581,17 +600,13 @@ impl MetalRenderer {
     fn count(&mut self, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
         let presents = self.async_presents.clone();
         let finished = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            presents.state.lock().finished += 1;
-            presents.finished.notify_all();
+            *presents.finished.lock() += 1;
+            presents.completion.notify_all();
         });
         // SAFETY: Metal copies the block. Its captured state is thread-safe, and the
         // block does not access the command buffer supplied by Metal.
         unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&finished)) };
         self.counted += 1;
-    }
-
-    pub fn set_completes_before_present(&mut self, completes: bool) {
-        self.completes_before_present = completes;
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
@@ -629,18 +644,22 @@ impl MetalRenderer {
                 return false;
             }
         };
-        // Native views sit beneath the layer, so it can only be opaque, and
-        // eligible for direct-to-display presentation, while none are showing.
-        let shows_native_views = !scene.native_views.is_empty();
-        if shows_native_views != self.shows_native_views {
-            self.shows_native_views = shows_native_views;
-            layer.setOpaque(self.opaque && !shows_native_views);
+        if resize_extent.is_none() {
+            self.update_native_view_opacity(scene, &layer);
+        }
+        if self
+            .transaction_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.present_again = true;
+            return false;
         }
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
             );
+            self.present_again |= self.presents_with_transaction();
             return false;
         };
         // The drawable was sized when the layer handed it out, which can be
@@ -651,6 +670,14 @@ impl MetalRenderer {
             (texture.height() as i32).into(),
         );
 
+        if self
+            .transaction_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            log::warn!("drawable acquisition exceeded the {GPU_WAIT:?} presentation budget");
+            self.present_again = true;
+            return false;
+        }
         if let Some(expected) = resize_extent {
             let layer_size = layer.drawableSize();
             if viewport_size != expected
@@ -668,29 +695,63 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
+                self.present_again |= self.presents_with_transaction();
                 return false;
             }
         };
 
-        self.present_again = false;
-        if self.presents_with_transaction {
-            if self.completes_before_present {
-                self.count(&command_buffer);
+        if let Some(deadline) = self.transaction_deadline {
+            self.count(&command_buffer);
+            if Instant::now() >= deadline {
+                // Let Metal release the frame resources without presenting the expired frame.
+                command_buffer.commit();
+                log::warn!("encoding exceeded the {GPU_WAIT:?} presentation budget");
+                self.present_again = true;
+                return false;
             }
-            command_buffer.commit();
-            if self.completes_before_present {
-                self.frames_finished().wait();
+            let ready = if resize_extent.is_some() {
+                command_buffer.commit();
+                self.frames_finished().wait(deadline)
+                    && command_buffer.status() == MTLCommandBufferStatus::Completed
+            } else {
+                // Explicit native draws only need scheduling. A resize needs GPU completion.
+                let (send, receive) = sync_channel(1);
+                let scheduled =
+                    RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        let _ = send.try_send(());
+                    });
+                // SAFETY: Metal copies the block, which only signals through a thread-safe sender.
+                unsafe { command_buffer.addScheduledHandler(RcBlock::as_ptr(&scheduled)) };
+                command_buffer.commit();
+                receive
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok()
+                    && command_buffer.status() != MTLCommandBufferStatus::Error
+            };
+            if !ready || Instant::now() >= deadline {
+                log::warn!(
+                    "transactional frame unfinished after {GPU_WAIT:?} or failed: {:?}",
+                    command_buffer.status(),
+                );
+                self.present_again = true;
+                return false;
             }
-            command_buffer.waitUntilScheduled();
+            if resize_extent.is_some() {
+                self.update_native_view_opacity(scene, &layer);
+            }
             drawable.present();
-            self.async_presents.state.lock().epoch += 1;
+            self.present_epoch += 1;
+            self.async_presents.state.lock().epoch = self.present_epoch;
         } else {
             let presents = self.async_presents.clone();
-            let epoch = presents.state.lock().epoch;
+            let epoch = self.present_epoch;
             let present = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let mut state = presents.state.lock();
                 if state.due(epoch) {
                     drawable.present();
+                } else {
+                    drop(state);
+                    log::debug!("dropped a frame presented too late");
                 }
             });
             // SAFETY: Metal copies the block. The retained drawable is used only for
@@ -699,7 +760,18 @@ impl MetalRenderer {
             self.count(&command_buffer);
             command_buffer.commit();
         }
+        self.present_again = false;
         true
+    }
+
+    fn update_native_view_opacity(&mut self, scene: &Scene, layer: &CAMetalLayer) {
+        // Native views sit beneath the layer, so it can only be opaque, and
+        // eligible for direct-to-display presentation, while none are showing.
+        let shows_native_views = !scene.native_views.is_empty();
+        if shows_native_views != self.shows_native_views {
+            self.shows_native_views = shows_native_views;
+            layer.setOpaque(self.opaque && !shows_native_views);
+        }
     }
 
     fn render_frame(
