@@ -4,7 +4,7 @@
 // a lens that bends its edge band. The instance transport defines `load_glass`.
 
 struct Glass {
-    order: u32,
+    index_in_batch: u32,
     pad: u32,
     bounds: Bounds,
     content_mask: Bounds,
@@ -60,6 +60,47 @@ fn fs_glass_upsample(input: GlassBlurVarying) -> @location(0) vec4<f32> {
     return sum / 12.0;
 }
 
+fn glass_group(g: Glass) -> u32 {
+    return g.pad & 0xffu;
+}
+
+fn glass_fuse(g: Glass) -> f32 {
+    return f32(g.pad >> 8u) / 16.0;
+}
+
+fn glass_edge(p: vec2<f32>, g: Glass) -> vec4<f32> {
+    let half_size = g.bounds.size * 0.5;
+    let rel = p - (g.bounds.origin + half_size);
+    let radius = min(g.corner_radius, min(half_size.x, half_size.y));
+    let q = abs(rel) - (half_size - radius);
+    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    var normal = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+    if (q.x > 0.0 && q.y > 0.0) {
+        normal = normalize(q);
+    }
+    normal *= select(vec2<f32>(-1.0), vec2<f32>(1.0), rel >= vec2<f32>(0.0));
+    return vec4<f32>(d, normal, 0.0);
+}
+
+fn glass_smooth_union(a: f32, b: f32, k: f32) -> f32 {
+    if (k <= 0.0) {
+        return min(a, b);
+    }
+    let u = max(vec2<f32>(k - a, k - b), vec2<f32>(0.0));
+    return max(k, min(a, b)) - length(u);
+}
+
+fn glass_field(p: vec2<f32>, hub_id: u32, hub: Glass) -> f32 {
+    var d = glass_edge(p, hub).x;
+    for (var i = hub_id + 1u; i < hub_id + hub.padding.y; i++) {
+        let member = load_glass(i);
+        if (glass_group(member) == glass_group(hub)) {
+            d = glass_smooth_union(d, glass_edge(p, member).x, glass_fuse(hub));
+        }
+    }
+    return d;
+}
+
 struct GlassVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) glass_id: u32,
@@ -71,9 +112,32 @@ fn vs_glass(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) inst
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let g = load_glass(instance_id);
     var out = GlassVarying();
-    out.position = to_device_position(unit_vertex, g.bounds);
     out.glass_id = instance_id;
-    out.clip_distances = distance_from_clip_rect_impl(unit_vertex * g.bounds.size + g.bounds.origin, g.content_mask);
+    var bounds = g.bounds;
+    let group = glass_group(g);
+    if (group != 0u) {
+        // Only the first shape of each group emits geometry.
+        for (var i = instance_id - g.index_in_batch; i < instance_id; i++) {
+            if (glass_group(load_glass(i)) == group) {
+                out.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+                out.clip_distances = vec4<f32>(-1.0);
+                return out;
+            }
+        }
+        var lo = bounds.origin;
+        var hi = lo + bounds.size;
+        for (var i = instance_id + 1u; i < instance_id + g.padding.y; i++) {
+            let member = load_glass(i);
+            if (glass_group(member) == group) {
+                lo = min(lo, member.bounds.origin);
+                hi = max(hi, member.bounds.origin + member.bounds.size);
+            }
+        }
+        let grow = vec2<f32>(glass_fuse(g) * 0.25 + 2.0);
+        bounds = Bounds(lo - grow, hi - lo + 2.0 * grow);
+    }
+    out.position = to_device_position(unit_vertex, bounds);
+    out.clip_distances = distance_from_clip_rect_impl(unit_vertex * bounds.size + bounds.origin, g.content_mask);
     return out;
 }
 
@@ -85,25 +149,30 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let g = load_glass(input.glass_id);
 
     let p = input.position.xy;
-    let half_size = g.bounds.size * 0.5;
-    let center = g.bounds.origin + half_size;
-    let radius = min(g.corner_radius, min(half_size.x, half_size.y));
-    let rel = p - center;
-    let q = abs(rel) - (half_size - radius);
-    // Signed distance to the rounded rectangle; negative inside.
-    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    var d: f32;
+    var n: vec2<f32>;
+    if (glass_group(g) == 0u) {
+        let edge = glass_edge(p, g);
+        d = edge.x;
+        n = edge.yz;
+    } else {
+        let id = input.glass_id;
+        d = glass_field(p, id, g);
+        let e = vec2<f32>(1.0, 0.0);
+        let gradient = vec2<f32>(
+            glass_field(p + e.xy, id, g) - glass_field(p - e.xy, id, g),
+            glass_field(p + e.yx, id, g) - glass_field(p - e.yx, id, g),
+        );
+        n = vec2<f32>(0.0, -1.0);
+        if (length(gradient) > 1e-5) {
+            n = normalize(gradient);
+        }
+    }
     let coverage = saturate(0.5 - d);
     if (coverage <= 0.0) {
-        return vec4<f32>(0.0);
+        discard;
     }
-
     let tint = hsla_to_rgba(g.tint);
-    // Outward normal of the nearest edge.
-    var n = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
-    if (q.x > 0.0 && q.y > 0.0) {
-        n = normalize(q);
-    }
-    n *= select(vec2<f32>(-1.0), vec2<f32>(1.0), rel >= vec2<f32>(0.0));
 
     // 1 on the rim, 0 once past the bezel; a circular profile, like a lens edge.
     let edge = saturate(1.0 + d / max(g.bezel, 1.0));
