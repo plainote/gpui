@@ -184,7 +184,7 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let offset = -n * bend * g.refraction;
     let uv = (p + offset) / viewport;
     // A little dispersion along the edge.
-    let dispersion = -n * bend * 0.12 * g.refraction / viewport;
+    let dispersion = -n * bend * g.dispersion * g.refraction / viewport;
     var color = vec3<f32>(
         textureSampleLevel(t_sprite, s_sprite, uv + dispersion, 0.0).r,
         textureSampleLevel(t_sprite, s_sprite, uv, 0.0).g,
