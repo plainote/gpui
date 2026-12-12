@@ -71,7 +71,7 @@ use std::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 mod native_views;
@@ -678,10 +678,7 @@ struct MacWindowState {
     last_visibility: Option<WindowVisibility>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     next_frame_size: Option<Size<Pixels>>,
-    frame_resize: Option<FrameResize>,
-    retry_frame_resize: bool,
-    present_retry_at: Option<Instant>,
-    present_retry_wake: Option<gpui::Task<()>>,
+    restore_resize_redraw: Option<Box<dyn FnOnce()>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
     should_close_callback: Option<Box<dyn FnMut() -> bool>>,
@@ -915,7 +912,6 @@ impl MacWindowState {
     }
 
     fn stop_display_link(&mut self) {
-        self.present_retry_wake.take();
         match &mut self.frame_source {
             FrameSource::View(link) => link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
@@ -998,8 +994,10 @@ impl MacWindowState {
         size(px(width as f32), px(height as f32))
     }
 
-    fn frame_for_content_size(&self, size: Size<Pixels>, frame: NSRect) -> Option<NSRect> {
+    fn take_next_frame(&mut self) -> Option<NSRect> {
+        let size = self.next_frame_size.take()?;
         let window = self.native_window();
+        let frame = window.frame();
         let mut content = window.contentRectForFrameRect(frame);
         let width = f64::from(size.width.as_f32());
         let height = f64::from(size.height.as_f32());
@@ -1013,8 +1011,7 @@ impl MacWindowState {
         // AppKit measures from the bottom edge.
         content.origin.y += content.size.height - height;
         content.size = NSSize::new(width, height);
-        let target = window.frameRectForContentRect(content);
-        (target != frame).then_some(target)
+        Some(window.frameRectForContentRect(content))
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1218,10 +1215,7 @@ impl MacWindow {
                     last_visibility: None,
                     resize_callback: None,
                     next_frame_size: None,
-                    frame_resize: None,
-                    retry_frame_resize: false,
-                    present_retry_at: None,
-                    present_retry_wake: None,
+                    restore_resize_redraw: None,
                     moved_callback: None,
                     display_changed_callback: None,
                     should_close_callback: None,
@@ -1507,7 +1501,6 @@ impl Drop for MacWindow {
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
-        this.present_retry_wake.take();
         match &mut this.frame_source {
             FrameSource::View(link) => link.invalidate(),
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
@@ -1602,9 +1595,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn resize_with_next_frame(&mut self, size: Size<Pixels>) {
-        let mut state = self.0.lock();
-        state.next_frame_size = Some(size);
-        state.retry_frame_resize = false;
+        self.0.lock().next_frame_size = Some(size);
     }
 
     fn next_frame_resize(&self) -> Option<Box<dyn FnOnce() -> bool>> {
@@ -2303,37 +2294,24 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw_with_viewport(&self, scene: &gpui::Scene, viewport: Size<gpui::DevicePixels>) {
+        if let Some(view_link) = &self.2 {
+            view_link.did_present();
+        }
         let mut this = self.0.lock();
-        let resize_extent = if this.frame_resize.is_some() {
+        let native_view_layout = native_views::plan_layout(&this, scene);
+        native_views::update_background(&mut this, scene);
+        native_views::scene_drawn(&mut this, scene);
+        let resize_extent = this.restore_resize_redraw.as_ref().map(|_| {
             let native_extent = this.content_size().to_device_pixels(this.scale_factor());
             if native_extent != viewport {
                 log::debug!(
                     "resize viewport {viewport:?} differs from native extent {native_extent:?}"
                 );
-                return;
             }
-            Some(viewport)
-        } else {
-            None
-        };
-        let native_view_layout = native_views::plan_layout(&this, scene);
-        if resize_extent.is_none() {
-            native_views::update_background(&mut this, scene);
-            native_views::scene_drawn(&mut this, scene);
-        }
-        let submitted = this.renderer.draw_with_resize_extent(scene, resize_extent);
-        if let Some(resize) = &mut this.frame_resize {
-            resize.submitted |= submitted;
-            if !submitted {
-                return;
-            }
-            native_views::update_background(&mut this, scene);
-            native_views::scene_drawn(&mut this, scene);
-        }
+            viewport
+        });
+        this.renderer.draw_with_resize_extent(scene, resize_extent);
         drop(this);
-        if submitted && let Some(view_link) = &self.2 {
-            view_link.did_present();
-        }
         native_views::apply_layout(&self.0, native_view_layout);
     }
 
@@ -3568,25 +3546,16 @@ fn update_window_drawable_size(window_state: &Rc<Mutex<MacWindowState>>, update_
             state.resize_callback.take(),
         )
     };
-    let content_size = || {
-        window
-            .contentView()
-            .map_or_default(|view| view.frame().size)
-    };
+    let content_size = || window.contentView().map_or_default(|view| view.frame().size);
     let to_pixels = |size: NSSize| gpui::size(px(size.width as f32), px(size.height as f32));
     let scale_factor = || get_scale_factor(Retained::as_ptr(&window).cast_mut().cast());
 
     if let Some(layer) = layer {
-        let scale_factor = scale_factor();
-        let extent = if update_scale {
-            content_size()
-        } else {
-            view.frame().size
-        };
-        let drawable_size = to_pixels(extent).to_device_pixels(scale_factor);
         if update_scale {
-            layer.setContentsScale(f64::from(scale_factor));
+            layer.setContentsScale(f64::from(scale_factor()));
         }
+        let extent = if update_scale { content_size() } else { view.frame().size };
+        let drawable_size = to_pixels(extent).to_device_pixels(scale_factor());
         layer.setDrawableSize(NSSize::new(
             f64::from(drawable_size.width.0),
             f64::from(drawable_size.height.0),
@@ -3797,6 +3766,8 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
             callback,
             true,
             RequestFrameOptions {
+                // Explicit display requests include the pre-order-in draw of a hidden panel.
+                require_presentation: true,
                 signal_at,
                 signal_source: FrameRequestSource::NativeCallback,
                 ..Default::default()
@@ -3904,103 +3875,53 @@ fn run_frame(
     transactional: bool,
     mut options: RequestFrameOptions,
 ) {
-    let retry_due = {
-        let lock = state.lock();
-        (lock.retry_frame_resize || lock.renderer.needs_present_again())
-            && lock.present_retry_at.is_none_or(|at| Instant::now() >= at)
-    };
-    if !transactional || present_with_transaction(state) {
-        options.require_presentation |= retry_due;
-        callback(options);
-        end_frame_resize(state);
-    } else {
-        state.lock().renderer.request_present_again();
+    if transactional {
+        present_with_transaction(state);
     }
+    options.require_presentation |= state.lock().renderer.take_present_again();
+    callback(options);
+    end_frame_resize(state);
 
     let mut lock = state.lock();
-    lock.renderer.end_transactional_present();
+    lock.renderer.set_presents_with_transaction(false);
     lock.request_frame_callback = Some(callback);
-    if lock.retry_frame_resize || lock.renderer.needs_present_again() {
-        if retry_due || lock.present_retry_at.is_none() {
-            lock.present_retry_wake.take();
-            lock.present_retry_at = Some(Instant::now() + Duration::from_millis(100));
-        }
-        arm_present_retry(&mut lock);
-    } else {
-        lock.present_retry_at = None;
-        lock.present_retry_wake.take();
-    }
-}
-
-fn arm_present_retry(state: &mut MacWindowState) {
-    let (Some(at), FrameSource::View(frames)) = (state.present_retry_at, &state.frame_source)
-    else {
-        return;
-    };
-    if state.present_retry_wake.is_some()
-        || state.closed.load(Ordering::Acquire)
-        || !state
+    if lock.renderer.needs_present_again()
+        && !lock.closed.load(Ordering::Acquire)
+        && lock.native_window().isVisible()
+        && lock
             .native_window()
             .occlusionState()
             .contains(NSWindowOcclusionState::Visible)
+        && let FrameSource::View(frames) = &lock.frame_source
     {
-        return;
+        frames.wake();
     }
-
-    let frames = Rc::downgrade(frames);
-    let timer = state
-        .background_executor
-        .timer(at.saturating_duration_since(Instant::now()));
-    state.present_retry_wake = Some(state.foreground_executor.spawn(async move {
-        timer.await;
-        if let Some(frames) = frames.upgrade() {
-            frames.wake();
-        }
-    }));
 }
 
-fn present_with_transaction(state: &Rc<Mutex<MacWindowState>>) -> bool {
-    let deadline = renderer::Renderer::new_transaction_deadline();
+fn present_with_transaction(state: &Rc<Mutex<MacWindowState>>) {
     let lock = state.lock();
-    if let Some(deadline) = lock.renderer.transaction_deadline() {
-        return Instant::now() < deadline;
+    if lock.renderer.presents_with_transaction() {
+        return;
     }
     let finished = lock.renderer.frames_finished();
     drop(lock);
-    finished.wait(deadline) && state.lock().renderer.begin_transactional_present(deadline)
-}
-
-struct FrameResize {
-    window: Retained<NSWindow>,
-    original_frame: NSRect,
-    requested_size: Size<Pixels>,
-    restore_redraw: Box<dyn FnOnce()>,
-    submitted: bool,
+    finished.wait();
+    state.lock().renderer.set_presents_with_transaction(true);
 }
 
 /// Called after next-frame callbacks and outside the App borrow. Leave the transaction open
 /// through the draw and present, including the layout of AppKit's other views.
 fn begin_frame_resize(state: &Rc<Mutex<MacWindowState>>) -> bool {
     let mut lock = state.lock();
-    let Some(requested_size) = lock.next_frame_size.take() else {
+    let Some(frame) = lock.take_next_frame() else {
         return false;
     };
-    lock.retry_frame_resize = false;
     let window = lock.native_window().retain();
-    let original_frame = window.frame();
-    let Some(frame) = lock.frame_for_content_size(requested_size, original_frame) else {
-        return false;
-    };
     // SAFETY: The window state owns a live instance of the GPUI NSView subclass.
     let view = unsafe { lock.native_view.cast::<NSView>().as_ref() }.retain();
     let layer = lock.renderer.layer().map(Message::retain);
     drop(lock);
-    if !present_with_transaction(state) {
-        let mut lock = state.lock();
-        lock.next_frame_size = Some(requested_size);
-        lock.retry_frame_resize = true;
-        return false;
-    }
+    present_with_transaction(state);
 
     let redraw_policy = view.layerContentsRedrawPolicy();
     let redraw_on_bounds_change = layer.as_ref().is_some_and(|layer| {
@@ -4010,56 +3931,39 @@ fn begin_frame_resize(state: &Rc<Mutex<MacWindowState>>) -> bool {
     });
     // AppKit can display during commit, where a redundant GPUI draw can stall on nextDrawable.
     view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
+    let restore_window = window.clone();
+    let mut lock = state.lock();
+    lock.restore_resize_redraw = Some(Box::new(move || {
+        if restore_window.hasShadow() {
+            restore_window.invalidateShadow();
+        }
+        view.setLayerContentsRedrawPolicy(redraw_policy);
+        if let Some(layer) = layer {
+            layer.setNeedsDisplayOnBoundsChange(redraw_on_bounds_change);
+        }
+    }));
+    lock.renderer.set_completes_before_present(true);
+    drop(lock);
     // SAFETY: CATransaction's thread-local transaction starts here on the main thread.
     unsafe {
         let _: () = msg_send![class!(CATransaction), begin];
     }
     window.setFrame_display(frame, true);
-    let changed = window.frame() != original_frame;
-    let restore_window = window.clone();
-    state.lock().frame_resize = Some(FrameResize {
-        window,
-        original_frame,
-        requested_size,
-        submitted: false,
-        restore_redraw: Box::new(move || {
-            if restore_window.hasShadow() {
-                restore_window.invalidateShadow();
-            }
-            view.setLayerContentsRedrawPolicy(redraw_policy);
-            if let Some(layer) = layer {
-                layer.setNeedsDisplayOnBoundsChange(redraw_on_bounds_change);
-            }
-        }),
-    });
-    if !changed {
-        end_frame_resize(state);
-    }
-    changed
+    true
 }
 
-/// Commit after GPUI presents. Restore the old bounds in the same transaction when the
-/// resize has no matching submission, then retry unless an observer queued a newer size.
+/// Commit and flush after GPUI presents, then restore the view's AppKit redraw policy.
 fn end_frame_resize(state: &Rc<Mutex<MacWindowState>>) {
-    let resize = state.lock().frame_resize.take();
-    if let Some(resize) = resize {
-        if !resize.submitted && resize.window.frame() != resize.original_frame {
-            resize.window.setFrame_display(resize.original_frame, true);
-            let mut lock = state.lock();
-            if lock.next_frame_size.is_none() {
-                lock.next_frame_size = Some(resize.requested_size);
-                lock.retry_frame_resize = true;
-            }
-        }
+    let restore_redraw = state.lock().restore_resize_redraw.take();
+    if let Some(restore_redraw) = restore_redraw {
         // SAFETY: begin_frame_resize opened this transaction on the same thread.
         unsafe {
             let _: () = msg_send![class!(CATransaction), commit];
-            if resize.submitted {
-                // Send the enclosing implicit transaction before the run loop's next flush.
-                let _: () = msg_send![class!(CATransaction), flush];
-            }
+            // Send the enclosing implicit transaction before the run loop's next flush.
+            let _: () = msg_send![class!(CATransaction), flush];
         }
-        (resize.restore_redraw)();
+        restore_redraw();
+        state.lock().renderer.set_completes_before_present(false);
     }
 }
 
