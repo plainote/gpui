@@ -2001,6 +2001,36 @@ mod glass_tests {
     }
 
     #[test]
+    fn nested_layer_composites_above_both_outer_glass_shapes() {
+        let mut original = Scene::default();
+        let bounds = rect(0., 0., 100., 100.);
+        original.push_layer();
+        original.insert_primitive(glass(bounds));
+        original.push_layer();
+        original.insert_primitive(Quad {
+            background: crate::white().into(),
+            ..quad(bounds)
+        });
+        original.pop_layer();
+        original.insert_primitive(glass(bounds));
+        original.pop_layer();
+        let mut replayed = Scene::default();
+        replayed.replay(0..original.len(), &original);
+        for mut scene in [original, replayed] {
+            scene.finish();
+            let mut batches = scene.batches();
+            assert!(matches!(
+                batches.next(),
+                Some(PrimitiveBatch::Glass { range, .. }) if range == (0..2)
+            ));
+            assert!(
+                matches!(batches.next(), Some(PrimitiveBatch::Quads(range)) if range == (0..1))
+            );
+            assert!(batches.next().is_none());
+        }
+    }
+
+    #[test]
     fn glass_refreshes_for_bright_bar_one_pixel_outside() {
         let mut scene = Scene::default();
         scene.insert_primitive(glass(rect(0., 0., 40., 40.)));

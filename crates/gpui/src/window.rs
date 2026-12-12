@@ -6051,8 +6051,10 @@ impl Window {
         });
     }
 
-    /// Paint a glass shape: it frosts and refracts everything painted before it
-    /// that lies beneath it. Paint its contents afterwards.
+    /// Paint a glass shape that frosts and refracts the pixels below it in scene
+    /// compositing order. Paint its contents afterwards in the same layer, or
+    /// in a nested layer composited above it. An outer layer is composited
+    /// before its nested layers, even if it paints more glass after them.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_glass(
