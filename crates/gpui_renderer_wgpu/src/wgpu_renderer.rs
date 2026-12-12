@@ -1382,9 +1382,10 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        let quads = scene.quads_with_glass_tint();
         let mut instance_offset = 0;
         let instance_bindings = self
-            .write_instances(scene, &mut instance_offset)
+            .write_instances(scene, &quads, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -1397,13 +1398,13 @@ impl WgpuRendererCore {
                     scene.polychrome_sprites.len(),
                 )
             })?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
+        let depth_scale = quad_depth_scale(quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
-            quad_count: scene.quads.len() as u32,
+            quad_count: quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
             pad: 0,
         };
@@ -1420,7 +1421,7 @@ impl WgpuRendererCore {
             .context("depth texture missing")?
             .view;
         // Quads are written first, so their instance indices are their
-        // indices in `scene.quads` on both transports, which the quad depths
+        // indices in the merged quad list on both transports, which the quad depths
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
@@ -1464,7 +1465,7 @@ impl WgpuRendererCore {
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
+                instance_range(0..quads.len()),
                 &mut pass,
             );
 
@@ -1472,10 +1473,13 @@ impl WgpuRendererCore {
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
-            for batch in scene.batches() {
+            for batch in scene.batches_without_glass_reuse() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                let (minimum_depth, maximum_depth) = if matches!(
+                    &batch,
+                    PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass { .. }
+                ) {
                     (0.0, 1.0)
                 } else {
                     let depth = quad_depth(quad_cursor, depth_scale);
@@ -1491,12 +1495,14 @@ impl WgpuRendererCore {
                 );
 
                 match batch {
-                    PrimitiveBatch::Quads(range) => {
+                    // PORT STUB(glass-wgpu): Glass instances are uploaded as flat tint quads.
+                    PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass { range, .. } => {
+                        let start = quad_cursor as usize;
                         quad_cursor += range.len() as u32;
                         self.draw_instances(
                             &instance_bindings.quads,
                             &self.resources().pipelines.quads,
-                            instance_range(range),
+                            instance_range(start..quad_cursor as usize),
                             &mut pass,
                         )
                     }
@@ -1614,14 +1620,11 @@ impl WgpuRendererCore {
     fn write_instances(
         &mut self,
         scene: &Scene,
+        quads: &[gpui::Quad],
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
         Ok(InstanceBindings {
-            quads: self.write_instance_binding(
-                "quads_bind_group",
-                instance_offset,
-                &scene.quads,
-            )?,
+            quads: self.write_instance_binding("quads_bind_group", instance_offset, quads)?,
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -1677,7 +1680,7 @@ impl WgpuRendererCore {
 
     fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
         let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
-        for batch in scene.batches() {
+        for batch in scene.batches_without_glass_reuse() {
             let texture_id = match batch {
                 PrimitiveBatch::MonochromeSprites { texture_id, .. }
                 | PrimitiveBatch::SubpixelSprites { texture_id, .. }

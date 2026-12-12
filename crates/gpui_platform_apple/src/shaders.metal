@@ -1352,3 +1352,248 @@ bool has_border(Edges_ScaledPixels border_widths) {
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
 }
+
+// Glass (Vesper L0-10 spike). The renderer blurs everything drawn before a
+// glass batch into a half-resolution dual-Kawase pyramid, then draws each
+// glass shape by sampling the blur through a lens that bends its edge band.
+
+struct GlassBlurVertexOutput {
+  float4 position [[position]];
+  float2 uv;
+};
+
+// One triangle that covers the whole target.
+vertex GlassBlurVertexOutput glass_blur_vertex(uint vertex_id [[vertex_id]]) {
+  float2 uv = float2((vertex_id << 1) & 2, vertex_id & 2);
+  GlassBlurVertexOutput output;
+  output.position = float4(uv * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+  output.uv = uv;
+  return output;
+}
+
+// `texel` is one texel of the target, in source UV.
+fragment float4 glass_downsample_fragment(GlassBlurVertexOutput input [[stage_in]],
+                                          texture2d<float> source [[texture(0)]],
+                                          constant float2 *texel [[buffer(0)]]) {
+  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+  float2 o = *texel * GLASS_DOWN_TAP_RADIUS;
+  float4 sum = source.sample(s, input.uv) * 4.;
+  sum += source.sample(s, input.uv - o);
+  sum += source.sample(s, input.uv + o);
+  sum += source.sample(s, input.uv + float2(o.x, -o.y));
+  sum += source.sample(s, input.uv - float2(o.x, -o.y));
+  return sum / 8.;
+}
+
+fragment float4 glass_upsample_fragment(GlassBlurVertexOutput input [[stage_in]],
+                                        texture2d<float> source [[texture(0)]],
+                                        constant float2 *texel [[buffer(0)]]) {
+  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+  float2 o = *texel * GLASS_UP_TAP_RADIUS;
+  float2 half_o = o * 0.5;
+  float4 sum = source.sample(s, input.uv + float2(-o.x, 0.));
+  sum += source.sample(s, input.uv + float2(-half_o.x, half_o.y)) * 2.;
+  sum += source.sample(s, input.uv + float2(0., o.y));
+  sum += source.sample(s, input.uv + float2(half_o.x, half_o.y)) * 2.;
+  sum += source.sample(s, input.uv + float2(o.x, 0.));
+  sum += source.sample(s, input.uv + float2(half_o.x, -half_o.y)) * 2.;
+  sum += source.sample(s, input.uv + float2(0., -o.y));
+  sum += source.sample(s, input.uv + float2(-half_o.x, -half_o.y)) * 2.;
+  return sum / 12.;
+}
+
+struct GlassVertexOutput {
+  uint glass_id [[flat]];
+  float4 position [[position]];
+};
+
+struct GlassFragmentInput {
+  uint glass_id [[flat]];
+  float4 position [[position]];
+};
+
+// Spike L1-26: fused glass. A shape's group is the low byte of `pad`; the fusion
+// radius, in sixteenths of a device pixel, is the rest.
+uint glass_group(Glass g) { return g.pad & 0xffu; }
+float glass_fuse(Glass g) { return float(g.pad >> 8) / GLASS_FUSION_SCALE; }
+
+float glass_sd(float2 p, Glass g) {
+  float2 half_size = float2(g.bounds.size.width, g.bounds.size.height) * 0.5;
+  float2 center = float2(g.bounds.origin.x, g.bounds.origin.y) + half_size;
+  float radius = min(g.corner_radius, min(half_size.x, half_size.y));
+  float2 q = abs(p - center) - (half_size - radius);
+  return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - radius;
+}
+
+// Circular smooth union: outside, two fields within k of each other meet in an arc,
+// like a liquid neck; inside, distances stay exact, so a shape tucked into another
+// leaves no crease (the polynomial smin's ring, seen in the first run).
+float smin_k(float a, float b, float k) {
+  if (k <= 0.) {
+    return min(a, b);
+  }
+  float2 u = max(float2(k - a, k - b), 0.);
+  return max(k, min(a, b)) - length(u);
+}
+
+// The fused field at p of the group whose hub (first shape) is glass[hub]. Each
+// other member fuses with the hub alone, at the member's own distance, and members
+// never fuse with each other: the field is the plain minimum of the hub's union
+// with each member, so two bubbles rising side by side each get their own neck.
+float glass_field(float2 p, const device Glass *glass, uint2 range, uint hub) {
+  uint group = glass_group(glass[hub]);
+  float d_hub = glass_sd(p, glass[hub]);
+  float d = d_hub;
+  for (uint i = hub + 1; i < range.y; i++) {
+    if (glass_group(glass[i]) == group) {
+      d = min(d, smin_k(d_hub, glass_sd(p, glass[i]), glass_fuse(glass[i])));
+    }
+  }
+  return d;
+}
+
+// The element's opacity, carried as its transparency's f32 bits in pad2[0].
+float glass_opacity(Glass g) { return saturate(1. - as_type<float>(g.pad2[0])); }
+
+// Glass::OPAQUE_TINT: a tint this opaque mixes the blurred frame away entirely.
+constant float GLASS_OPAQUE_TINT = 0.998;
+
+vertex GlassVertexOutput glass_vertex(uint vertex_id [[vertex_id]],
+                                      uint glass_id [[instance_id]],
+                                      const device Glass *glass
+                                      [[buffer(GlassInputIndex_Glass)]],
+                                      constant Size_DevicePixels *viewport_size
+                                      [[buffer(GlobalInputIndex_ViewportSize)]],
+                                      constant uint2 *range
+                                      [[buffer(GlassInputIndex_Range)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  Glass g = glass[glass_id];
+  Bounds_ScaledPixels bounds = g.bounds;
+  uint group = glass_group(g);
+  if (group != 0u) {
+    // The group's first shape draws the whole fused blob; the others draw nothing.
+    for (uint i = range->x; i < glass_id; i++) {
+      if (glass_group(glass[i]) == group) {
+        GlassVertexOutput none;
+        none.glass_id = glass_id;
+        none.position = CULLED_POSITION;
+        return none;
+      }
+    }
+    float2 lo = float2(1e9), hi = float2(-1e9);
+    float k = 0.;
+    for (uint i = glass_id; i < range->y; i++) {
+      if (glass_group(glass[i]) == group) {
+        float2 o = float2(glass[i].bounds.origin.x, glass[i].bounds.origin.y);
+        float2 sz = float2(glass[i].bounds.size.width, glass[i].bounds.size.height);
+        lo = min(lo, o);
+        hi = max(hi, o + sz);
+        if (i != glass_id) {
+          k = max(k, glass_fuse(glass[i]));
+        }
+      }
+    }
+    // The circular union bulges most where two edges lie together, by
+    // (1 - 1/sqrt 2) k, about 0.293 k, so the largest member distance sets the
+    // growth (the hub's own distance is unused).
+    float grow = k * GLASS_FUSION_GROWTH + GLASS_FUSION_PADDING;
+    lo -= grow;
+    hi += grow;
+    bounds.origin.x = lo.x;
+    bounds.origin.y = lo.y;
+    bounds.size.width = hi.x - lo.x;
+    bounds.size.height = hi.y - lo.y;
+  }
+  ClippedVertex clipped = clip_to_mask(unit_vertex, bounds, g.content_mask.bounds);
+  GlassVertexOutput output;
+  output.glass_id = glass_id;
+  output.position = to_device_position_impl(clipped.position, viewport_size);
+  return output;
+}
+
+fragment float4 glass_fragment(GlassFragmentInput input [[stage_in]],
+                               const device Glass *glass [[buffer(GlassInputIndex_Glass)]],
+                               constant Size_DevicePixels *viewport_size
+                               [[buffer(GlassInputIndex_ViewportSize)]],
+                               texture2d<float> blurred
+                               [[texture(GlassInputIndex_Blurred)]],
+                               constant uint2 *range
+                               [[buffer(GlassInputIndex_Range)]],
+                               texture2d<float> light
+                               [[texture(GlassInputIndex_Light)]]) {
+  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+  Glass g = glass[input.glass_id];
+
+  float2 p = input.position.xy;
+  float d;
+  float2 n;
+  if (glass_group(g) == 0u) {
+    float2 half_size = float2(g.bounds.size.width, g.bounds.size.height) * 0.5;
+    float2 center = float2(g.bounds.origin.x, g.bounds.origin.y) + half_size;
+    float radius = min(g.corner_radius, min(half_size.x, half_size.y));
+    float2 rel = p - center;
+    float2 q = abs(rel) - (half_size - radius);
+    // Signed distance to the rounded rectangle; negative inside.
+    d = length(max(q, 0.)) + min(max(q.x, q.y), 0.) - radius;
+    // Outward normal of the nearest edge.
+    n = (q.x > 0. && q.y > 0.) ? normalize(q)
+        : (q.x > q.y ? float2(1., 0.) : float2(0., 1.));
+    n *= select(float2(-1.), float2(1.), rel >= 0.);
+  } else {
+    // The vertex shader drew this quad only for the group's hub.
+    uint hub = input.glass_id;
+    d = glass_field(p, glass, *range, hub);
+    // The fused field's gradient, by central differences, is the outward normal.
+    float2 e = float2(1., 0.);
+    float2 grad = float2(glass_field(p + e.xy, glass, *range, hub) - glass_field(p - e.xy, glass, *range, hub),
+                         glass_field(p + e.yx, glass, *range, hub) - glass_field(p - e.yx, glass, *range, hub));
+    n = length(grad) > 1e-5 ? normalize(grad) : float2(0., -1.);
+  }
+  // Apply the element opacity to coverage so fading reveals the backdrop.
+  // Recover the tint and rim strengths before the element opacity scaled them.
+  float opacity = glass_opacity(g);
+  float coverage = saturate(0.5 - d) * opacity;
+  if (coverage <= 0.) {
+    discard_fragment();
+  }
+  float4 tint = hsla_to_rgba(g.tint);
+  bool opaque = tint.a >= opacity * GLASS_OPAQUE_TINT;
+  tint.a = saturate(tint.a / opacity);
+  float rim = g.rim / opacity;
+
+  // 1 on the rim, 0 once past the bezel; a circular profile, like a lens edge.
+  float edge = saturate(1. + d / max(g.bezel, 1.));
+  float bend = 1. - sqrt(saturate(1. - edge * edge));
+
+  float3 color;
+  if (opaque) {
+    // An opaque tint mixes the blurred frame away entirely, so skip sampling it;
+    // the renderer may not have built the pyramid for this batch at all.
+    color = tint.rgb;
+  } else {
+    float2 viewport = float2(viewport_size->width, viewport_size->height);
+    // Scene reuse bounds this offset and its dispersion in Glass::refraction_radius.
+    float2 offset = -n * bend * g.refraction;
+    float2 uv = (p + offset) / viewport;
+    // A colour fringe along the edge, as a fraction of the refraction.
+    float2 dispersion = -n * bend * g.dispersion * g.refraction / viewport;
+    float3 frosted = float3(blurred.sample(s, uv + dispersion).r,
+                            blurred.sample(s, uv).g,
+                            blurred.sample(s, uv - dispersion).b);
+    // Clear glass samples the first, lightly blurred pyramid level instead.
+    float3 clear = float3(light.sample(s, uv + dispersion).r,
+                          light.sample(s, uv).g,
+                          light.sample(s, uv - dispersion).b);
+    color = mix(clear, frosted, saturate(g.frost));
+    color = mix(color, tint.rgb, tint.a);
+  }
+
+  // Rim light from the top left: a hairline plus a soft glow inside the bezel.
+  float facing = dot(n, normalize(float2(-0.45, -1.)));
+  float hairline = saturate(1. + d / 1.5);
+  float glow = edge * edge * edge;
+  color += rim * (hairline * (0.25 + 0.5 * abs(facing)) +
+                    glow * 0.18 * max(facing, 0.));
+
+  return float4(saturate(color), coverage);
+}

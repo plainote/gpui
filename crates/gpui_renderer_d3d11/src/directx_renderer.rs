@@ -420,7 +420,8 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        let depth_scale = quad_depth_scale(scene.quads.len());
+        let quads = scene.quads_with_glass_tint();
+        let depth_scale = quad_depth_scale(quads.len());
         self.pre_draw(
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
@@ -428,7 +429,7 @@ impl D3D11Renderer {
             },
             depth_scale,
         )?;
-        self.upload_scene_buffers(scene)?;
+        self.upload_scene_buffers(scene, &quads)?;
 
         let annotation = self
             .devices
@@ -436,26 +437,29 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if !quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("opaque quads ({})", quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(quads.len())?;
         }
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
+        for batch in scene.batches_without_glass_reuse() {
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
 
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
+            if matches!(
+                &batch,
+                PrimitiveBatch::Quads(_) | PrimitiveBatch::Glass { .. }
+            ) {
                 self.set_viewport_depth_range(0.0, 1.0)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
@@ -464,9 +468,11 @@ impl D3D11Renderer {
 
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
+                // PORT STUB(glass-d3d): Glass instances are uploaded as flat tint quads.
+                PrimitiveBatch::Quads(range) | PrimitiveBatch::Glass { range, .. } => {
+                    let start = quad_cursor as usize;
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    self.draw_quads(start, range.len())
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -671,7 +677,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+    fn upload_scene_buffers(&mut self, scene: &Scene, quads: &[gpui::Quad]) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
         if !scene.shadows.is_empty() {
@@ -682,11 +688,11 @@ impl D3D11Renderer {
             )?;
         }
 
-        if !scene.quads.is_empty() {
+        if !quads.is_empty() {
             self.pipelines.quad_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &scene.quads,
+                quads,
             )?;
         }
 

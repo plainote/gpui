@@ -6051,6 +6051,115 @@ impl Window {
         });
     }
 
+    /// Paint a glass shape that frosts and refracts the pixels below it in scene
+    /// compositing order. Paint its contents afterwards in the same layer, or
+    /// in a nested layer composited above it. An outer layer is composited
+    /// before its nested layers, even if it paints more glass after them.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_glass(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radius: Pixels,
+        bezel: Pixels,
+        refraction: Pixels,
+        rim: f32,
+        tint: Hsla,
+    ) {
+        self.paint_glass_fused(
+            bounds,
+            corner_radius,
+            bezel,
+            refraction,
+            rim,
+            tint,
+            0,
+            px(0.),
+        );
+    }
+
+    /// Like `paint_glass`, but shapes painted with the same nonzero `group` melt
+    /// together like drops of liquid (a smooth union of their distance fields). The
+    /// group's first shape is its hub: each other member fuses with the hub alone,
+    /// where it comes within its own `fuse` of it, and members never fuse with each
+    /// other. The hub's `fuse` is unused. The hub supplies the lens, rim, tint and
+    /// opacity for the whole group. Groups 1 to 255.
+    ///
+    /// Fusion is limited to a single glass batch. Paint the members consecutively
+    /// in compositing order. An intervening draw can split the batch even when
+    /// it lies outside the group's bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_glass_fused(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radius: Pixels,
+        bezel: Pixels,
+        refraction: Pixels,
+        rim: f32,
+        tint: Hsla,
+        group: u8,
+        fuse: Pixels,
+    ) {
+        self.paint_glass_styled(
+            bounds,
+            &crate::GlassStyle {
+                corner_radius,
+                bezel,
+                refraction,
+                rim,
+                tint,
+                group,
+                fuse,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Paint a glass shape with every parameter, including the colour fringe at its
+    /// edge and how frosted it is.
+    pub fn paint_glass_styled(&mut self, bounds: Bounds<Pixels>, style: &crate::GlassStyle) {
+        use crate::Glass;
+        let crate::GlassStyle {
+            corner_radius,
+            bezel,
+            refraction,
+            rim,
+            tint,
+            group,
+            fuse,
+            dispersion,
+            frost,
+        } = *style;
+
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let opacity = self.element_opacity();
+        // The spare alignment word carries the group (low 8 bits) and the fusion
+        // radius in sixteenths of a device pixel (high 24), so the GPU layout of
+        // `Glass` doesn't change for the other renderers.
+        let fuse_16ths = (f32::from(fuse) * scale_factor * crate::GLASS_FUSION_SCALE)
+            .clamp(0., 16_777_215.) as u32;
+        self.next_frame.scene.insert_primitive(Glass {
+            order: 0,
+            pad: group as u32 | (fuse_16ths << 8),
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radius: corner_radius.scale(scale_factor),
+            bezel: bezel.scale(scale_factor),
+            refraction: refraction.scale(scale_factor),
+            rim: rim * opacity,
+            tint: tint.opacity(opacity),
+            dispersion: dispersion.clamp(0., 1.),
+            frost: frost.clamp(0., 1.),
+            // The element's transparency (1 - opacity) as f32 bits, so a zeroed word
+            // means fully opaque. Metal takes the opacity back out of the tint and rim
+            // and scales the shape's coverage, so fading reveals the backdrop.
+            // The flat-fill renderers use the already-scaled tint alpha.
+            pad2: [(1. - opacity.clamp(0., 1.)).to_bits(), 0],
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(
