@@ -84,6 +84,7 @@ impl GlassTargets {
         encoder: &mut wgpu::CommandEncoder,
         pipelines: &GlassPipelines,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+        #[cfg(test)] draws: &mut super::GlassTestDraws,
     ) {
         let mut source = &self.color.sample;
         for (pass, target) in GLASS_BLUR_PASSES.into_iter().zip(&self.pyramid) {
@@ -92,6 +93,12 @@ impl GlassTargets {
                 GlassBlurPass::Upsample(_) => &pipelines.upsample,
             };
             fullscreen_pass(encoder, &target.view, pipeline, source, queries);
+            #[cfg(test)]
+            match pass {
+                GlassBlurPass::Downsample(_) => draws.downsample += 1,
+                GlassBlurPass::Upsample(_) => draws.upsample += 1,
+            }
+
             source = &target.sample;
         }
     }
