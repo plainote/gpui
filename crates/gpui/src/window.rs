@@ -2419,6 +2419,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
+                            || window.next_frame_resize.get()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
                         {
@@ -2435,10 +2436,10 @@ impl Window {
 
                 // Platforms that stop requesting frames for idle windows only
                 // deliver another request after a wakeup. If demand remains
-                // after this frame (the window was re-invalidated mid-draw, or
-                // animations scheduled next-frame callbacks), re-arm the frame
-                // source explicitly.
+                // after this frame (e.g. render queued a resize or an animation
+                // queued a callback), re-arm the frame source explicitly.
                 if invalidator.is_dirty()
+                    || next_frame_resize.get()
                     || !next_frame_callbacks.borrow().is_empty()
                     || scene_animation_interval.get().is_some()
                 {
@@ -3611,14 +3612,21 @@ impl Window {
     /// macOS the window's new frame and the frame drawn at it reach the screen together;
     /// elsewhere it resizes as [`Self::resize`] does. The size it has (±½ device pixel) is free.
     pub fn resize_with_next_frame(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize_with_next_frame(size);
         let tolerance = 0.5 / self.scale_factor;
         let differs = |a: Pixels, b: Pixels| (a.as_f32() - b.as_f32()).abs() >= tolerance;
-        if differs(size.width, self.viewport_size.width)
-            || differs(size.height, self.viewport_size.height)
+        if !differs(size.width, self.viewport_size.width)
+            && !differs(size.height, self.viewport_size.height)
         {
-            self.next_frame_resize.set(true);
+            return;
+        }
+        self.platform_window.resize_with_next_frame(size);
+        self.next_frame_resize.set(true);
+        if self.invalidator.not_drawing() {
             self.refresh();
+        } else {
+            // A direct draw can run while the platform's frame source is parked.
+            self.platform_window.schedule_frame();
+            self.invalidator.wake_platform();
         }
     }
 
@@ -10209,6 +10217,47 @@ mod tests {
         assert!(
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
+        );
+    }
+
+    #[gpui::test]
+    fn resize_during_render_wakes_and_preserves_the_pending_size(cx: &mut TestAppContext) {
+        use crate::PlatformWindow as _;
+
+        struct ResizeOnRender(Rc<Cell<bool>>);
+
+        impl Render for ResizeOnRender {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if self.0.replace(false) {
+                    let current = window.viewport_size();
+                    let requested = size(current.width + px(20.), current.height + px(20.));
+                    window.resize_with_next_frame(requested);
+                    window.resize_with_next_frame(current);
+                }
+                div()
+            }
+        }
+
+        let request_resize = Rc::new(Cell::new(false));
+        let window = cx.add_window(|_, _| ResizeOnRender(request_resize.clone()));
+        let platform = cx.test_window(window.into());
+        assert!(platform.simulate_scheduled_frame());
+        assert!(platform.simulate_scheduled_frame());
+        assert!(!platform.frame_scheduled());
+
+        let original = platform.bounds().size;
+        let wakes = platform.frame_wake_count();
+        request_resize.set(true);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        assert_eq!(
+            (platform.bounds().size, platform.frame_wake_count() > wakes),
+            (
+                size(original.width + px(20.), original.height + px(20.)),
+                true
+            ),
+            "a resize during draw must wake the frame source and survive a current-size request",
         );
     }
 
