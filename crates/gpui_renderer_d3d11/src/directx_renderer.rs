@@ -501,9 +501,9 @@ impl D3D11Renderer {
                     quad_cursor += range.len() as u32;
                     self.draw_quads(range.start, range.len())
                 }
-                PrimitiveBatch::Glass(range) => {
+                PrimitiveBatch::Glass { range, blur } => {
                     let glass_end = range.end;
-                    self.draw_glass(range, depth)?;
+                    self.draw_glass(range, depth, blur)?;
                     let next_opaque_end = glass_quad_limit(scene, glass_end, opaque_end);
                     if next_opaque_end > opaque_end {
                         self.set_viewport_depth_range(0.0, 1.0)?;
@@ -871,7 +871,7 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_glass(&mut self, range: Range<usize>, depth: f32) -> Result<()> {
+    fn draw_glass(&mut self, range: Range<usize>, depth: f32, blur: bool) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_mut().context("resources missing")?;
         let context = &devices.device_context;
@@ -884,6 +884,9 @@ impl D3D11Renderer {
             .batch_params_buffer
             .as_ref()
             .context("batch params buffer missing")?;
+        // The scene marks its first glass batch dirty every frame. Also build
+        // after allocation so a reused pyramid always has valid contents.
+        let blur = blur || resources.glass.is_none();
         if resources.glass.is_none() {
             resources.glass = Some(create_glass_targets(
                 &devices.device,
@@ -900,35 +903,42 @@ impl D3D11Renderer {
             ..resources.viewport
         };
 
-        // SAFETY: All views belong to this context's device and remain live
-        // through the calls. Each source is unbound before switching targets.
-        unsafe {
-            context.OMSetRenderTargets(None, None);
-            context.CopyResource(&glass.copy, render_target);
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.OMSetBlendState(None, None, u32::MAX);
-            context.PSSetSamplers(0, Some(sampler));
-            let mut source = &glass.copy_srv;
-            for (index, level) in glass.levels.iter().enumerate() {
-                let pass = if index < GLASS_BLUR_LEVELS {
-                    &self.pipelines.glass_downsample
-                } else {
-                    &self.pipelines.glass_upsample
-                };
-                context.OMSetRenderTargets(Some(slice::from_ref(&level.rtv)), None);
-                context.RSSetViewports(Some(slice::from_ref(&level.viewport)));
-                context.VSSetShader(&pass.vertex, None);
-                context.PSSetShader(&pass.fragment, None);
-                context.PSSetShaderResources(0, Some(slice::from_ref(source)));
-                context.Draw(3, 0);
-                context.PSSetShaderResources(0, Some(&unbound));
-                source = &level.srv;
+        if blur {
+            // SAFETY: All views belong to this context's device and remain live
+            // through the calls. Each source is unbound before switching targets.
+            unsafe {
+                context.OMSetRenderTargets(None, None);
+                context.CopyResource(&glass.copy, render_target);
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.OMSetBlendState(None, None, u32::MAX);
+                context.PSSetSamplers(0, Some(sampler));
+                let mut source = &glass.copy_srv;
+                for (index, level) in glass.levels.iter().enumerate() {
+                    let pass = if index < GLASS_BLUR_LEVELS {
+                        &self.pipelines.glass_downsample
+                    } else {
+                        &self.pipelines.glass_upsample
+                    };
+                    context.OMSetRenderTargets(Some(slice::from_ref(&level.rtv)), None);
+                    context.RSSetViewports(Some(slice::from_ref(&level.viewport)));
+                    context.VSSetShader(&pass.vertex, None);
+                    context.PSSetShader(&pass.fragment, None);
+                    context.PSSetShaderResources(0, Some(slice::from_ref(source)));
+                    context.Draw(3, 0);
+                    context.PSSetShaderResources(0, Some(&unbound));
+                    source = &level.srv;
+                }
+                context.OMSetRenderTargets(
+                    Some(slice::from_ref(&resources.render_target_view)),
+                    resources.depth_stencil_view.as_ref(),
+                );
+                context.RSSetViewports(Some(slice::from_ref(&viewport)));
             }
-            context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
-            );
-            context.RSSetViewports(Some(slice::from_ref(&viewport)));
+        }
+
+        // SAFETY: The light view belongs to this device and the window
+        // target is bound. The view occupies a dedicated pixel shader slot.
+        unsafe {
             // Keep t2 and t3 intact for the path buffers.
             context.PSSetShaderResources(4, Some(slice::from_ref(&glass.levels[0].srv)));
         }
