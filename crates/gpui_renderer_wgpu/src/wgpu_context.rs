@@ -128,7 +128,62 @@ pub struct CompositorGpuHint {
     pub device_id: u32,
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn request_test_device()
+-> anyhow::Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    gpui::block_on(async {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("failed to request adapter: {error}"))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("gpui_wgpu_test_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits())
+                    .using_alignment(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                default_queue: wgpu::QueueDescriptor::default(),
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
+        Ok((instance, adapter, device, queue))
+    })
+}
+
 impl WgpuContext {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn headless_for_test() -> anyhow::Result<(Self, TextureFormat)> {
+        let (instance, adapter, device, queue) = request_test_device()?;
+        let target_format = Self::headless_target_format(&adapter)
+            .context("test adapter has no supported headless render target format")?;
+        let atlas_format = Self::select_color_texture_format(&adapter)?;
+        let context = Self::from_native_adapter_and_device(
+            instance,
+            adapter,
+            device,
+            queue,
+            false,
+            atlas_format,
+        );
+        Ok((context, target_format))
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn new(
         instance: wgpu::Instance,

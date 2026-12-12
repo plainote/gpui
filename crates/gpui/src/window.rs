@@ -6100,8 +6100,10 @@ impl Window {
         });
     }
 
-    /// Paint a glass shape: it frosts and refracts everything painted before it
-    /// that lies beneath it. Paint its contents afterwards.
+    /// Paint a glass shape that frosts and refracts the pixels below it in scene
+    /// compositing order. Paint its contents afterwards in the same layer, or
+    /// in a nested layer composited above it. An outer layer is composited
+    /// before its nested layers, even if it paints more glass after them.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_glass(
@@ -6126,9 +6128,15 @@ impl Window {
     }
 
     /// Like `paint_glass`, but shapes painted with the same nonzero `group` melt
-    /// together where they come within `fuse` of each other, like drops of liquid (a
-    /// smooth union of their distance fields). The first shape of a group supplies the
-    /// lens, rim and tint for all of them. Groups 1 to 255.
+    /// together like drops of liquid (a smooth union of their distance fields). The
+    /// group's first shape is its hub: each other member fuses with the hub alone,
+    /// where it comes within its own `fuse` of it, and members never fuse with each
+    /// other. The hub's `fuse` is unused. The hub supplies the lens, rim, tint and
+    /// opacity for the whole group. Groups 1 to 255.
+    ///
+    /// Fusion is limited to a single glass batch. Paint the members consecutively
+    /// in compositing order. An intervening draw can split the batch even when
+    /// it lies outside the group's bounds. Metal and wgpu support fusion.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_glass_fused(
         &mut self,
@@ -6179,7 +6187,8 @@ impl Window {
         // The spare alignment word carries the group (low 8 bits) and the fusion
         // radius in sixteenths of a device pixel (high 24), so the GPU layout of
         // `Glass` doesn't change for the other renderers.
-        let fuse_16ths = (f32::from(fuse) * scale_factor * 16.).clamp(0., 16_777_215.) as u32;
+        let fuse_16ths = (f32::from(fuse) * scale_factor * crate::GLASS_FUSION_SCALE)
+            .clamp(0., 16_777_215.) as u32;
         self.next_frame.scene.insert_primitive(Glass {
             order: 0,
             pad: group as u32 | (fuse_16ths << 8),
@@ -6192,7 +6201,11 @@ impl Window {
             tint: tint.opacity(opacity),
             dispersion: dispersion.clamp(0., 1.),
             frost: frost.clamp(0., 1.),
-            pad2: [0; 2],
+            // The element's transparency (1 - opacity) as f32 bits, so a zeroed word
+            // means fully opaque. Metal and wgpu recover the unscaled tint and rim
+            // and scale the shape's coverage, so fading reveals the backdrop.
+            // Other renderers use the already-scaled tint alpha.
+            pad2: [(1. - opacity.clamp(0., 1.)).to_bits(), 0],
         });
     }
 

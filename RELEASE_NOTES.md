@@ -42,16 +42,18 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
-- gpui: Add `Window::paint_glass_styled` with configurable dispersion and frost on Metal.
-- gpui: Add `Window::paint_glass_fused` to join glass shapes on Metal.
-- gpui: Add `Window::paint_glass` for a refracted backdrop on Metal, with a flat tint on wgpu and Direct3D 11.
+- gpui: Add `Window::paint_glass_styled` with configurable dispersion and frost on Metal, wgpu and Direct3D 11.
+- gpui: Add `Window::paint_glass_fused` to join glass shapes on Metal and wgpu.
+- gpui: Add `Window::paint_glass` for a refracted backdrop on macOS Metal, wgpu and Direct3D 11, with a flat tint on iOS.
 - gpui: Build synthetic accessibility subtrees and inspect accessibility updates in window tests.
 
 - gpui: Add `Window::resize_with_next_frame` to present a programmatic resize and its new frame together on macOS. A current-size request preserves a pending resize.
 
 ### Changed
 
-- gpui_platform_apple: Reuse the glass blur pyramid across batches when no new draw intersects the next glass.
+- gpui_platform_apple: Fuse glass groups around a hub, fade their coverage with element opacity, and skip backdrop blur for opaque tints.
+
+- gpui_platform_apple: Reuse the glass blur pyramid across batches when no new draw intersects the next glass sampling footprint, including fused shapes.
 
 ### Fixed
 
