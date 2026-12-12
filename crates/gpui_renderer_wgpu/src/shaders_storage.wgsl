@@ -46,3 +46,9 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
 fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
     return b_poly_sprites[instance_id];
 }
+
+@group(1) @binding(0) var<storage, read> b_glass: array<Glass>;
+
+fn load_glass(instance_id: u32) -> Glass {
+    return b_glass[instance_id];
+}
