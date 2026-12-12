@@ -47,6 +47,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Add `Window::paint_glass` for a refracted backdrop on Metal, with a flat tint on wgpu and Direct3D 11.
 - gpui: Build synthetic accessibility subtrees and inspect accessibility updates in window tests.
 
+- gpui: Add `Window::resize_with_next_frame` to present a programmatic resize and its new frame together on macOS. A current-size request preserves a pending resize.
+
 ### Changed
 
 - gpui_platform_apple: Reuse the glass blur pyramid across batches when no new draw intersects the next glass.

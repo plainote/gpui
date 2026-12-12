@@ -1313,6 +1313,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn resize(&mut self, size: Size<Pixels>);
+    /// Resizes the content to `size` with the next frame, keeping the top-left corner, so the
+    /// new size and that frame reach the screen together; a platform that can't, resizes now.
+    fn resize_with_next_frame(&mut self, size: Size<Pixels>) {
+        self.resize(size);
+    }
+    /// The pending `resize_with_next_frame`, which GPUI runs right before that frame draws,
+    /// after its next-frame callbacks and outside any update. It returns whether the size changed.
+    fn next_frame_resize(&self) -> Option<Box<dyn FnOnce() -> bool>> {
+        None
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -1415,6 +1425,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    #[doc(hidden)]
+    fn draw_with_viewport(&self, scene: &Scene, _viewport: Size<DevicePixels>) {
+        self.draw(scene);
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
