@@ -59,6 +59,7 @@ pub(super) struct GlassTargets {
     pub(super) size: Size<DevicePixels>,
     pub(super) color: GlassTarget,
     pyramid: [GlassTarget; 7],
+    pub(super) glass_samples: wgpu::BindGroup,
 }
 
 impl GlassTargets {
@@ -77,10 +78,12 @@ impl GlassTargets {
                 },
             )
         });
+        let glass_samples = glass_samples(resources, &pyramid[6].view, &pyramid[0].view);
         Self {
             size,
             color: GlassTarget::new(resources, format, size),
             pyramid,
+            glass_samples,
         }
     }
 
@@ -101,10 +104,33 @@ impl GlassTargets {
             source = &target.sample;
         }
     }
+}
 
-    pub(super) fn blurred(&self) -> &wgpu::BindGroup {
-        &self.pyramid[6].sample
-    }
+fn glass_samples(
+    resources: &WgpuResources,
+    blurred: &wgpu::TextureView,
+    light: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    resources
+        .device
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass_samples"),
+            layout: &resources.bind_group_layouts.glass_textures,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(blurred),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(light),
+                },
+            ],
+        })
 }
 
 pub(super) fn glass_quad_limit(scene: &Scene, glass_start: usize, quad_start: usize) -> usize {

@@ -18,6 +18,8 @@ struct Glass {
     padding: vec2<u32>,
 }
 
+@group(2) @binding(2) var t_glass_light: texture_2d<f32>;
+
 struct GlassBlurVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -185,13 +187,18 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let uv = (p + offset) / viewport;
     // A little dispersion along the edge.
     let dispersion = -n * bend * g.dispersion * g.refraction / viewport;
-    var color = vec3<f32>(
+    let frosted = vec3<f32>(
         textureSampleLevel(t_sprite, s_sprite, uv + dispersion, 0.0).r,
         textureSampleLevel(t_sprite, s_sprite, uv, 0.0).g,
         textureSampleLevel(t_sprite, s_sprite, uv - dispersion, 0.0).b,
     );
 
-    color = mix(color, tint.rgb, tint.a);
+    let clear = vec3<f32>(
+        textureSampleLevel(t_glass_light, s_sprite, uv + dispersion, 0.0).r,
+        textureSampleLevel(t_glass_light, s_sprite, uv, 0.0).g,
+        textureSampleLevel(t_glass_light, s_sprite, uv - dispersion, 0.0).b,
+    );
+    var color = mix(mix(clear, frosted, saturate(g.frost)), tint.rgb, tint.a);
 
     // Rim light from the top left: a hairline plus a soft glow inside the bezel.
     let facing = dot(n, normalize(vec2<f32>(-0.45, -1.0)));

@@ -186,6 +186,7 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
+    glass_textures: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
 }
 
@@ -617,24 +618,36 @@ impl WgpuRendererCore {
             })
         };
 
+        let texture_entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
         let texture = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture_layout"),
+            entries: &texture_entries,
+        });
+        let glass_textures = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glass_textures_layout"),
             entries: &[
+                texture_entries[0],
+                texture_entries[1],
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
+                    binding: 2,
+                    ..texture_entries[0]
                 },
             ],
         });
@@ -688,6 +701,7 @@ impl WgpuRendererCore {
             instances,
             path_tiles,
             texture,
+            glass_textures,
             surfaces,
         }
     }
@@ -997,7 +1011,7 @@ impl WgpuRendererCore {
                 "fs_glass",
                 &layouts.globals,
                 &layouts.instances,
-                Some(&layouts.texture),
+                Some(&layouts.glass_textures),
                 wgpu::PrimitiveTopology::TriangleStrip,
                 &[Some(color_target)],
                 false,
@@ -1572,7 +1586,7 @@ impl WgpuRendererCore {
                             minimum_depth,
                             maximum_depth,
                         );
-                        pass.set_bind_group(2, targets.blurred(), &[]);
+                        pass.set_bind_group(2, &targets.glass_samples, &[]);
                         self.draw_instances(
                             instances,
                             &resources.pipelines.glass.shape,
