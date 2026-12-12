@@ -2047,6 +2047,30 @@ mod glass_tests {
     }
 
     #[test]
+    fn a_disjoint_draw_between_group_members_splits_the_glass_batch() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(Glass {
+            pad: 1,
+            ..glass(rect(0., 0., 50., 50.))
+        });
+        scene.insert_primitive(quad(rect(400., 400., 50., 50.)));
+        scene.insert_primitive(Glass {
+            pad: 1,
+            ..glass(rect(50., 0., 50., 50.))
+        });
+        scene.finish();
+        let mut batches = scene.batches();
+        assert!(
+            matches!(batches.next(), Some(PrimitiveBatch::Glass { range, .. }) if range == (0..1))
+        );
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(range)) if range == (0..1)));
+        assert!(
+            matches!(batches.next(), Some(PrimitiveBatch::Glass { range, .. }) if range == (1..2))
+        );
+        assert!(batches.next().is_none());
+    }
+
+    #[test]
     fn glass_tracks_both_reads_and_writes_of_a_fused_neck() {
         let grouped = |x| Glass {
             pad: 1 | (12800 << 8),

@@ -6084,6 +6084,10 @@ impl Window {
     /// where it comes within its own `fuse` of it, and members never fuse with each
     /// other. The hub's `fuse` is unused. The hub supplies the lens, rim, tint and
     /// opacity for the whole group. Groups 1 to 255.
+    ///
+    /// Fusion is limited to a single glass batch. Paint the members consecutively
+    /// in compositing order. An intervening draw can split the batch even when
+    /// it lies outside the group's bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_glass_fused(
         &mut self,
