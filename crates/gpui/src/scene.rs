@@ -5,9 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges,
+    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -423,6 +423,21 @@ impl Scene {
         allow(dead_code)
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        self.batches_impl(None)
+    }
+
+    /// Batches for a renderer using the Metal Kawase pyramid and hub unions.
+    pub fn batches_with_glass_viewport(
+        &self,
+        viewport: Size<DevicePixels>,
+    ) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        self.batches_impl(Some(viewport))
+    }
+
+    fn batches_impl(
+        &self,
+        glass_viewport: Option<Size<DevicePixels>>,
+    ) -> impl Iterator<Item = PrimitiveBatch> + '_ {
         BatchIterator {
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
@@ -445,6 +460,8 @@ impl Scene {
             glass_start: 0,
             glass_iter: self.glass.iter().peekable(),
             scene: self,
+            glass_viewport,
+            glass_blur_radius: None,
             blurred: false,
             drawn: Vec::new(),
         }
@@ -653,6 +670,8 @@ struct BatchIterator<'a> {
     glass_start: usize,
     glass_iter: Peekable<slice::Iter<'a, Glass>>,
     scene: &'a Scene,
+    glass_viewport: Option<Size<DevicePixels>>,
+    glass_blur_radius: Option<ScaledPixels>,
     /// Whether an earlier batch established a blur checkpoint.
     blurred: bool,
     /// What has been drawn since that checkpoint, while glass is still to come.
@@ -662,11 +681,7 @@ struct BatchIterator<'a> {
 impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
-    /// Glass reuses the last pyramid unless something drawn since it lies under one of
-    /// its shapes. GPUI orders a primitive one above whatever it overlaps, so glass
-    /// over different content lands in different batches; without this, each would
-    /// rebuild the pyramid, the costly part of the pass. Shapes in one batch already
-    /// skip each other's content, so a reused pyramid looks the same.
+    /// Reuse the pyramid if no intervening draw intersects the sampling footprint.
     fn next(&mut self) -> Option<Self::Item> {
         let batch = self.next_batch()?;
         let scene = self.scene;
@@ -680,18 +695,32 @@ impl<'a> Iterator for BatchIterator<'a> {
         match batch {
             PrimitiveBatch::Glass { range, .. } => {
                 let glass = &scene.glass[range.clone()];
+                let blur_radius = *self
+                    .glass_blur_radius
+                    .get_or_insert_with(|| glass_blur_radius(self.glass_viewport));
+                let include_members = self.glass_viewport.is_none();
+                let writes = || {
+                    Glass::visible_shapes(glass).chain(
+                        // Other backends can draw the members independently.
+                        glass.iter().filter_map(|shape| {
+                            if !include_members || shape.group() == 0 {
+                                return None;
+                            }
+                            let bounds = visible(&shape.bounds, &shape.content_mask);
+                            (!bounds.is_empty()).then_some((shape, bounds))
+                        }),
+                    )
+                };
                 let blur = !self.blurred
-                    || glass.iter().any(|g| {
-                        let shape = visible(&g.bounds, &g.content_mask);
-                        self.drawn.iter().any(|drawn| drawn.intersects(&shape))
+                    || writes().any(|(shape, bounds)| {
+                        let footprint = bounds.dilate(blur_radius + shape.refraction_radius());
+                        self.drawn.iter().any(|drawn| drawn.intersects(&footprint))
                     });
                 if blur {
                     self.blurred = true;
                     self.drawn.clear();
                 }
-                // Later glass sitting on this glass needs it in the pyramid.
-                self.drawn
-                    .extend(glass.iter().map(|g| visible(&g.bounds, &g.content_mask)));
+                self.drawn.extend(writes().map(|(_, bounds)| bounds));
                 Some(PrimitiveBatch::Glass { range, blur })
             }
             batch => {
@@ -1387,7 +1416,126 @@ pub struct Glass {
     pub pad2: [u32; 2],
 }
 
+/// Downsampling reaches half a destination texel on each axis.
+pub const GLASS_DOWN_TAP_RADIUS: f32 = 0.5;
+/// Upsampling reaches one destination texel on each axis.
+pub const GLASS_UP_TAP_RADIUS: f32 = 1.0;
+/// Conservative maximum bulge of the circular smooth union per unit of fusion distance.
+pub const GLASS_FUSION_GROWTH: f32 = 0.3;
+/// Additional room for the coverage ramp of a fused shape.
+pub const GLASS_FUSION_PADDING: f32 = 2.0;
+/// Fixed-point scale of the packed fusion distance.
+pub const GLASS_FUSION_SCALE: f32 = 16.0;
+
+/// One pass of the Metal pyramid, with its target size divisor.
+#[derive(Clone, Copy)]
+pub enum GlassBlurPass {
+    /// Read the preceding larger texture.
+    Downsample(i32),
+    /// Read the preceding smaller texture.
+    Upsample(i32),
+}
+
+/// The Metal pyramid in execution order.
+pub const GLASS_BLUR_PASSES: [GlassBlurPass; 7] = [
+    GlassBlurPass::Downsample(2),
+    GlassBlurPass::Downsample(4),
+    GlassBlurPass::Downsample(8),
+    GlassBlurPass::Downsample(16),
+    GlassBlurPass::Upsample(8),
+    GlassBlurPass::Upsample(4),
+    GlassBlurPass::Upsample(2),
+];
+
+impl GlassBlurPass {
+    fn divisor(self) -> i32 {
+        match self {
+            Self::Downsample(divisor) | Self::Upsample(divisor) => divisor,
+        }
+    }
+
+    /// The pass's texture size for this drawable.
+    pub fn target_size(self, viewport: Size<DevicePixels>) -> Size<DevicePixels> {
+        let divisor = self.divisor();
+        Size {
+            width: DevicePixels((viewport.width.0 / divisor).max(1)),
+            height: DevicePixels((viewport.height.0 / divisor).max(1)),
+        }
+    }
+
+    fn tap_radius(self) -> f32 {
+        match self {
+            Self::Downsample(_) => GLASS_DOWN_TAP_RADIUS,
+            Self::Upsample(_) => GLASS_UP_TAP_RADIUS,
+        }
+    }
+
+    fn texel_radius(self, viewport: Option<Size<DevicePixels>>) -> f32 {
+        viewport.map_or_else(
+            // Bound the ratio for callers without a drawable size, including odd sizes.
+            || (2 * self.divisor() - 1) as f32,
+            |viewport| {
+                let target = self.target_size(viewport);
+                (viewport.width.0 as f32 / target.width.0 as f32)
+                    .max(viewport.height.0 as f32 / target.height.0 as f32)
+            },
+        )
+    }
+}
+
+fn glass_blur_radius(viewport: Option<Size<DevicePixels>>) -> ScaledPixels {
+    let mut source = 1.;
+    let mut radius = 0.;
+    for pass in GLASS_BLUR_PASSES {
+        let target = pass.texel_radius(viewport);
+        // Linear filtering can reach a full source texel from the tap position.
+        radius += pass.tap_radius() * target + source;
+        source = target;
+    }
+    // The final glass sample itself is bilinear. The first pyramid level has
+    // the same texel size as the last, and a shorter chain of dependencies.
+    ScaledPixels(radius + source)
+}
+
 impl Glass {
+    fn group(&self) -> u8 {
+        self.pad as u8
+    }
+
+    fn refraction_radius(&self) -> ScaledPixels {
+        // The shader's normal has unit length, its bend is in [0, 1], and
+        // dispersion adds or subtracts a fraction of the same offset.
+        ScaledPixels(self.refraction.0.abs() * (1. + self.dispersion.abs()))
+    }
+
+    /// The hubs and their conservative write bounds, matching Metal's vertex
+    /// bounds and clipping. Ungrouped shapes are their own hubs.
+    fn visible_shapes(batch: &[Self]) -> impl Iterator<Item = (&Self, Bounds<ScaledPixels>)> + '_ {
+        let mut seen = [false; 256];
+        batch.iter().enumerate().filter_map(move |(index, hub)| {
+            let group = hub.group() as usize;
+            let mut bounds = hub.bounds;
+            if group != 0 {
+                if std::mem::replace(&mut seen[group], true) {
+                    return None;
+                }
+                let mut max_fuse = 0;
+                for member in &batch[index + 1..] {
+                    if member.group() as usize == group {
+                        bounds = bounds.join(&member.bounds);
+                        max_fuse = max_fuse.max(member.pad >> 8);
+                    }
+                }
+                bounds = bounds.dilate(ScaledPixels(
+                    max_fuse as f32 / GLASS_FUSION_SCALE * GLASS_FUSION_GROWTH
+                        + GLASS_FUSION_PADDING,
+                ));
+            }
+            bounds = bounds.intersect(&hub.content_mask.bounds);
+            (!bounds.is_empty()).then_some((hub, bounds))
+        })
+    }
+
     /// A tint alpha at or above this, before the element's opacity, mixes the
     /// blurred frame away entirely (`shaders.metal` uses the same bound).
     pub const OPAQUE_TINT: f32 = 0.998;
@@ -1850,6 +1998,41 @@ mod glass_tests {
         scene.insert_primitive(glass(rect(320., 20., 50., 50.)));
         scene.finish();
         assert_eq!(blurs(&scene), [true, true]);
+    }
+
+    #[test]
+    fn glass_refreshes_for_bright_bar_one_pixel_outside() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(glass(rect(0., 0., 40., 40.)));
+        scene.insert_primitive(Quad {
+            background: crate::white().into(),
+            ..quad(rect(198., 0., 1., 40.))
+        });
+        scene.insert_primitive(Glass {
+            frost: 1.,
+            ..glass(rect(200., 0., 40., 40.))
+        });
+        scene.finish();
+        assert_eq!(blurs(&scene), [true, true]);
+    }
+
+    #[test]
+    fn glass_tracks_both_reads_and_writes_of_a_fused_neck() {
+        let grouped = |x| Glass {
+            pad: 1 | (12800 << 8),
+            ..glass(rect(x, 100., 30., 40.))
+        };
+        let neck = rect(394., 110., 2., 20.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(glass(rect(950., 900., 10., 10.)));
+        scene.insert_primitive(quad(neck));
+        scene.insert_primitive(grouped(200.));
+        scene.insert_primitive(grouped(560.));
+        // This draw splits the batches without affecting the neck.
+        scene.insert_primitive(quad(rect(600., 600., 10., 10.)));
+        scene.insert_primitive(glass(neck));
+        scene.finish();
+        assert_eq!(blurs(&scene), [true, true, true]);
     }
 
     #[test]

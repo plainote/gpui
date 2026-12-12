@@ -50,7 +50,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 - gpui_platform_apple: Fuse glass groups around a hub, fade their coverage with element opacity, and skip backdrop blur for opaque tints.
 
-- gpui_platform_apple: Reuse the glass blur pyramid across batches when no new draw intersects the next glass.
+- gpui_platform_apple: Reuse the glass blur pyramid across batches when no new draw intersects the next glass sampling footprint, including fused shapes.
 
 ### Fixed
 

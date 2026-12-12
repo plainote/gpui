@@ -1371,12 +1371,12 @@ vertex GlassBlurVertexOutput glass_blur_vertex(uint vertex_id [[vertex_id]]) {
   return output;
 }
 
-// `half_texel` is half a texel of the target, in source UV.
+// `texel` is one texel of the target, in source UV.
 fragment float4 glass_downsample_fragment(GlassBlurVertexOutput input [[stage_in]],
                                           texture2d<float> source [[texture(0)]],
-                                          constant float2 *half_texel [[buffer(0)]]) {
+                                          constant float2 *texel [[buffer(0)]]) {
   constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-  float2 o = *half_texel;
+  float2 o = *texel * GLASS_DOWN_TAP_RADIUS;
   float4 sum = source.sample(s, input.uv) * 4.;
   sum += source.sample(s, input.uv - o);
   sum += source.sample(s, input.uv + o);
@@ -1387,17 +1387,18 @@ fragment float4 glass_downsample_fragment(GlassBlurVertexOutput input [[stage_in
 
 fragment float4 glass_upsample_fragment(GlassBlurVertexOutput input [[stage_in]],
                                         texture2d<float> source [[texture(0)]],
-                                        constant float2 *half_texel [[buffer(0)]]) {
+                                        constant float2 *texel [[buffer(0)]]) {
   constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-  float2 o = *half_texel;
-  float4 sum = source.sample(s, input.uv + float2(-o.x * 2., 0.));
-  sum += source.sample(s, input.uv + float2(-o.x, o.y)) * 2.;
-  sum += source.sample(s, input.uv + float2(0., o.y * 2.));
-  sum += source.sample(s, input.uv + float2(o.x, o.y)) * 2.;
-  sum += source.sample(s, input.uv + float2(o.x * 2., 0.));
-  sum += source.sample(s, input.uv + float2(o.x, -o.y)) * 2.;
-  sum += source.sample(s, input.uv + float2(0., -o.y * 2.));
-  sum += source.sample(s, input.uv + float2(-o.x, -o.y)) * 2.;
+  float2 o = *texel * GLASS_UP_TAP_RADIUS;
+  float2 half_o = o * 0.5;
+  float4 sum = source.sample(s, input.uv + float2(-o.x, 0.));
+  sum += source.sample(s, input.uv + float2(-half_o.x, half_o.y)) * 2.;
+  sum += source.sample(s, input.uv + float2(0., o.y));
+  sum += source.sample(s, input.uv + float2(half_o.x, half_o.y)) * 2.;
+  sum += source.sample(s, input.uv + float2(o.x, 0.));
+  sum += source.sample(s, input.uv + float2(half_o.x, -half_o.y)) * 2.;
+  sum += source.sample(s, input.uv + float2(0., -o.y));
+  sum += source.sample(s, input.uv + float2(-half_o.x, -half_o.y)) * 2.;
   return sum / 12.;
 }
 
@@ -1414,7 +1415,7 @@ struct GlassFragmentInput {
 // Spike L1-26: fused glass. A shape's group is the low byte of `pad`; the fusion
 // radius, in sixteenths of a device pixel, is the rest.
 uint glass_group(Glass g) { return g.pad & 0xffu; }
-float glass_fuse(Glass g) { return float(g.pad >> 8) / 16.; }
+float glass_fuse(Glass g) { return float(g.pad >> 8) / GLASS_FUSION_SCALE; }
 
 float glass_sd(float2 p, Glass g) {
   float2 half_size = float2(g.bounds.size.width, g.bounds.size.height) * 0.5;
@@ -1495,7 +1496,7 @@ vertex GlassVertexOutput glass_vertex(uint vertex_id [[vertex_id]],
     // The circular union bulges most where two edges lie together, by
     // (1 - 1/sqrt 2) k, about 0.293 k, so the largest member distance sets the
     // growth (the hub's own distance is unused).
-    float grow = k * 0.3 + 2.;
+    float grow = k * GLASS_FUSION_GROWTH + GLASS_FUSION_PADDING;
     lo -= grow;
     hi += grow;
     bounds.origin.x = lo.x;
@@ -1571,6 +1572,7 @@ fragment float4 glass_fragment(GlassFragmentInput input [[stage_in]],
     color = tint.rgb;
   } else {
     float2 viewport = float2(viewport_size->width, viewport_size->height);
+    // Scene reuse bounds this offset and its dispersion in Glass::refraction_radius.
     float2 offset = -n * bend * g.refraction;
     float2 uv = (p + offset) / viewport;
     // A colour fringe along the edge, as a fraction of the refraction.

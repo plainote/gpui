@@ -47,7 +47,6 @@ const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Half through one-sixteenth resolution, then back up to half.
-const GLASS_BLUR_LEVELS: usize = 4;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -787,7 +786,7 @@ impl MetalRenderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
+        for batch in scene.batches_with_glass_viewport(viewport_size) {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_))
@@ -936,14 +935,14 @@ impl MetalRenderer {
         descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         descriptor.setStorageMode(MTLStorageMode::Private);
         descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-        let levels = (0..GLASS_BLUR_LEVELS).chain((0..GLASS_BLUR_LEVELS - 1).rev());
-        self.glass_textures = levels
-            .map(|level| {
-                let divisor = 2 << level;
+        self.glass_textures = gpui::GLASS_BLUR_PASSES
+            .into_iter()
+            .map(|pass| {
+                let target = pass.target_size(size);
                 // SAFETY: The 2D textures have positive dimensions bounded by the render target.
                 unsafe {
-                    descriptor.setWidth((size.width.0 / divisor).max(1) as usize);
-                    descriptor.setHeight((size.height.0 / divisor).max(1) as usize);
+                    descriptor.setWidth(target.width.0 as usize);
+                    descriptor.setHeight(target.height.0 as usize);
                 }
                 self.device
                     .newTextureWithDescriptor(&descriptor)
@@ -962,11 +961,13 @@ impl MetalRenderer {
     ) -> Result<()> {
         self.update_glass_textures(viewport_size)?;
         let mut source = texture;
-        for (index, target) in self.glass_textures.iter().enumerate() {
-            let pipeline = if index < GLASS_BLUR_LEVELS {
-                &self.glass_downsample_pipeline_state
-            } else {
-                &self.glass_upsample_pipeline_state
+        for (pass, target) in gpui::GLASS_BLUR_PASSES
+            .into_iter()
+            .zip(&self.glass_textures)
+        {
+            let pipeline = match pass {
+                gpui::GlassBlurPass::Downsample(_) => &self.glass_downsample_pipeline_state,
+                gpui::GlassBlurPass::Upsample(_) => &self.glass_upsample_pipeline_state,
             };
             let descriptor = MTLRenderPassDescriptor::new();
             // SAFETY: Index zero is within the render pass's color attachment array.
@@ -978,14 +979,14 @@ impl MetalRenderer {
                 .renderCommandEncoderWithDescriptor(&descriptor)
                 .context("creating glass blur encoder")?;
             encoder.setRenderPipelineState(pipeline);
-            let half_texel = [0.5 / target.width() as f32, 0.5 / target.height() as f32];
+            let texel = [1. / target.width() as f32, 1. / target.height() as f32];
             // SAFETY: The sampled texture differs from the render target, Metal copies
             // the two floats, and the vertex shader synthesizes a full-screen triangle.
             unsafe {
                 encoder.setFragmentTexture_atIndex(Some(source), 0);
                 encoder.setFragmentBytes_length_atIndex(
-                    ptr::NonNull::from(&half_texel).cast(),
-                    mem::size_of_val(&half_texel),
+                    ptr::NonNull::from(&texel).cast(),
+                    mem::size_of_val(&texel),
                     0,
                 );
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
@@ -2172,6 +2173,66 @@ mod tests {
             renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
         assert_eq!(image.get_pixel(16, 32).0, [0, 0, 255, 255]);
         assert_eq!(image.get_pixel(33, 32).0, [255, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn glass_rebuilds_for_bright_bar_just_outside_the_shape() -> Result<()> {
+        let renderer_size = size(DevicePixels(257), DevicePixels(65));
+        let rect = |x, width| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(0.)),
+            size: size(ScaledPixels(width), ScaledPixels(65.)),
+        };
+        let mask = ContentMask {
+            bounds: rect(0., 257.),
+        };
+        let glass = |bounds| Glass {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            corner_radius: ScaledPixels(0.),
+            bezel: ScaledPixels(0.),
+            refraction: ScaledPixels(0.),
+            rim: 0.,
+            tint: gpui::transparent_black(),
+            dispersion: 0.,
+            frost: 1.,
+            pad2: [0; 2],
+        };
+        let bar = gpui::Quad {
+            bounds: rect(170., 1.),
+            content_mask: mask,
+            background: gpui::white().into(),
+            ..Default::default()
+        };
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let captures = [false, true].map(|bar_before_first_glass| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds: mask.bounds,
+                content_mask: mask,
+                background: gpui::black().into(),
+                ..Default::default()
+            });
+            if bar_before_first_glass {
+                scene.insert_primitive(bar);
+            }
+            scene.insert_primitive(glass(rect(0., 20.)));
+            if !bar_before_first_glass {
+                scene.insert_primitive(bar);
+            }
+            scene.insert_primitive(glass(rect(172., 40.)));
+            scene.finish();
+            renderer.render_scene_to_image(&scene, renderer_size)
+        });
+        let [updated, reference] = captures;
+        let updated = updated?;
+        let reference = reference?;
+        assert!(reference.get_pixel(173, 32)[0] > 0);
+        assert_eq!(updated.get_pixel(173, 32), reference.get_pixel(173, 32));
         Ok(())
     }
 

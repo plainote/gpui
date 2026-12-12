@@ -6132,7 +6132,8 @@ impl Window {
         // The spare alignment word carries the group (low 8 bits) and the fusion
         // radius in sixteenths of a device pixel (high 24), so the GPU layout of
         // `Glass` doesn't change for the other renderers.
-        let fuse_16ths = (f32::from(fuse) * scale_factor * 16.).clamp(0., 16_777_215.) as u32;
+        let fuse_16ths = (f32::from(fuse) * scale_factor * crate::GLASS_FUSION_SCALE)
+            .clamp(0., 16_777_215.) as u32;
         self.next_frame.scene.insert_primitive(Glass {
             order: 0,
             pad: group as u32 | (fuse_16ths << 8),
