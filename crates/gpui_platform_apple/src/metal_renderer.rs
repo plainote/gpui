@@ -25,7 +25,7 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
@@ -1000,6 +1000,10 @@ impl MetalRenderer {
     ) -> Result<()> {
         self.update_glass_textures(viewport_size)?;
         let mut source = texture;
+        let pipelines = self
+            .glass_pipelines
+            .as_ref()
+            .context("glass pipelines were not prepared")?;
         for (pass, target) in gpui::GLASS_BLUR_PASSES
             .into_iter()
             .zip(&self.glass_textures)
