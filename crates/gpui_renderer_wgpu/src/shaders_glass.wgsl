@@ -146,6 +146,8 @@ fn vs_glass(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) inst
         bounds = Bounds(lo - grow, hi - lo + 2.0 * grow);
     }
     out.position = to_device_position(unit_vertex, bounds);
+    // The viewport maps z=1 to the current quad cursor's depth.
+    out.position.z = out.position.w;
     out.clip_distances = distance_from_clip_rect_impl(unit_vertex * bounds.size + bounds.origin, g.content_mask);
     return out;
 }

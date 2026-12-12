@@ -1545,13 +1545,14 @@ impl WgpuRendererCore {
             let mut path_tile_cursor = 0;
             let mut pyramid_dirty = true;
             for batch in scene.batches_with_glass_viewport(samples_glass.then_some(size)) {
-                // Quad shaders assign each quad its own depth.
-                // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    (0.0, 1.0)
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
+                let depth = quad_depth(quad_cursor, depth_scale);
+                let (minimum_depth, maximum_depth) = match &batch {
+                    // Quad shaders assign each quad its own depth.
+                    PrimitiveBatch::Quads(_) => (0.0, 1.0),
+                    // Glass vertices use clip-space z=1 so the viewport can
+                    // map them to the cursor depth without a zero-width range.
+                    PrimitiveBatch::Glass { .. } => (0.0, depth),
+                    _ => (depth, depth),
                 };
                 pass.set_viewport(
                     0.0,
@@ -3067,7 +3068,7 @@ mod tests {
 
     /// Channels are compared with a small tolerance so the assertions hold across
     /// drivers without pinning exact rasterizer output.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(target_os = "linux")]
     fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
         let actual = image.get_pixel(x, y).0;
         assert!(
@@ -3115,13 +3116,23 @@ mod tests {
         scene.insert_primitive(background);
         scene.insert_primitive(solid_quad(0., 0., 32., 64., gpui::blue()));
         scene.insert_primitive(test_glass(bounds));
-        scene.insert_primitive(solid_quad(0., 0., 32., 64., gpui::rgb(0x00ff00).into()));
+        scene.insert_primitive(solid_quad(0., 16., 32., 48., gpui::rgb(0x00ff00).into()));
         scene.finish();
 
         let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        assert_pixel(&image, 16, 32, [0, 255, 0, 255]);
-        let [red, green, blue, alpha] = image.get_pixel(33, 32).0;
-        assert!(red > 0 && blue > 0 && green <= 3 && alpha == 255);
+        let background = image.get_pixel(62, 32).0;
+        let earlier_quad = image.get_pixel(1, 1).0;
+        let later_quad = image.get_pixel(16, 32).0;
+        let glass_near_seam = image.get_pixel(33, 32).0;
+        let [red, green, blue, alpha] = glass_near_seam;
+        let later_quad_is_green = later_quad
+            .into_iter()
+            .zip([0, 255, 0, 255])
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 3);
+        assert!(
+            later_quad_is_green && red > 0 && blue > 0 && green <= 3 && alpha == 255,
+            "background side (62, 32) {background:?}, earlier blue quad (1, 1) {earlier_quad:?}, +             later green quad (16, 32) {later_quad:?}, glass near seam (33, 32) {glass_near_seam:?}"
+        );
         Ok(())
     }
 
@@ -3136,15 +3147,30 @@ mod tests {
         scene.insert_primitive(background);
         let mut red = gpui::red();
         red.a = 0.5;
+        let mut glass = test_glass(bounds);
+        glass.bounds = solid_quad(8., 8., 48., 48., red).bounds;
         scene.insert_primitive(gpui::Glass {
             tint: red,
             pad2: [0.5_f32.to_bits(), 0],
-            ..test_glass(bounds)
+            ..glass
         });
         scene.finish();
 
+        let assert_tint = |image: &image::RgbaImage, stage: &str| {
+            let center = image.get_pixel(32, 32).0;
+            let background = image.get_pixel(63, 63).0;
+            let shaded_quad = image.get_pixel(16, 16).0;
+            let later_quad = image.get_pixel(0, 0).0;
+            assert!(
+                center
+                    .into_iter()
+                    .zip([128, 0, 128, 255])
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 3),
+                "{stage}: expected faded tint at (32, 32), got {center:?}. +                 Background side (63, 63) {background:?}, earlier quad under glass (16, 16) +                 {shaded_quad:?}, later quad position (0, 0) {later_quad:?}"
+            );
+        };
         let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        assert_pixel(&image, 32, 32, [128, 0, 128, 255]);
+        assert_tint(&image, "tint only");
         assert!(renderer.core.glass_targets.is_none());
 
         // The opaque batch can establish the scene's checkpoint. A subsequent
@@ -3156,7 +3182,7 @@ mod tests {
         });
         scene.finish();
         let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        assert_pixel(&image, 32, 32, [128, 0, 128, 255]);
+        assert_tint(&image, "tint followed by sampling");
         assert!(renderer.core.glass_targets.is_some());
         Ok(())
     }
