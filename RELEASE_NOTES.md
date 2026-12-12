@@ -42,6 +42,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Build synthetic accessibility subtrees and inspect accessibility updates in window tests.
+
 ### Changed
 
 ### Fixed
