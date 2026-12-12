@@ -1,5 +1,5 @@
 use super::{FrameQueries, WgpuResources};
-use gpui::{DevicePixels, Scene, Size};
+use gpui::{DevicePixels, GLASS_BLUR_PASSES, Glass, GlassBlurPass, Scene, Size};
 
 pub(super) struct GlassPipelines {
     pub(super) shape: wgpu::RenderPipeline,
@@ -68,16 +68,8 @@ impl GlassTargets {
         format: wgpu::TextureFormat,
         size: Size<DevicePixels>,
     ) -> Self {
-        let pyramid = [2, 4, 8, 16, 8, 4, 2].map(|divisor| {
-            GlassTarget::new(
-                resources,
-                format,
-                Size {
-                    width: DevicePixels((size.width.0 / divisor).max(1)),
-                    height: DevicePixels((size.height.0 / divisor).max(1)),
-                },
-            )
-        });
+        let pyramid = GLASS_BLUR_PASSES
+            .map(|pass| GlassTarget::new(resources, format, pass.target_size(size)));
         let glass_samples = glass_samples(resources, &pyramid[6].view, &pyramid[0].view);
         Self {
             size,
@@ -92,15 +84,21 @@ impl GlassTargets {
         encoder: &mut wgpu::CommandEncoder,
         pipelines: &GlassPipelines,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+        #[cfg(test)] draws: &mut super::GlassTestDraws,
     ) {
         let mut source = &self.color.sample;
-        for (index, target) in self.pyramid.iter().enumerate() {
-            let pipeline = if index < 4 {
-                &pipelines.downsample
-            } else {
-                &pipelines.upsample
+        for (pass, target) in GLASS_BLUR_PASSES.into_iter().zip(&self.pyramid) {
+            let pipeline = match pass {
+                GlassBlurPass::Downsample(_) => &pipelines.downsample,
+                GlassBlurPass::Upsample(_) => &pipelines.upsample,
             };
             fullscreen_pass(encoder, &target.view, pipeline, source, queries);
+            #[cfg(test)]
+            match pass {
+                GlassBlurPass::Downsample(_) => draws.downsample += 1,
+                GlassBlurPass::Upsample(_) => draws.upsample += 1,
+            }
+
             source = &target.sample;
         }
     }
@@ -133,6 +131,31 @@ fn glass_samples(
         })
 }
 
+pub(super) fn glass_uses_pyramid(shapes: &[Glass]) -> bool {
+    shapes.iter().any(|shape| !shape.is_opaque())
+}
+
+pub(super) fn placeholder(resources: &WgpuResources) -> wgpu::BindGroup {
+    // Opaque shapes require texture bindings but never read them.
+    let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("opaque_glass_placeholder"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    glass_samples(resources, &view, &view)
+}
+
 pub(super) fn glass_quad_limit(scene: &Scene, glass_start: usize, quad_start: usize) -> usize {
     // At equal scene order, quads precede glass.
     scene
@@ -152,7 +175,7 @@ pub(super) fn fullscreen_pipeline(
 ) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(fragment),
-        bind_group_layouts: &[None, None, Some(texture_layout)],
+        bind_group_layouts: &[Some(texture_layout)],
         immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -209,7 +232,7 @@ pub(super) fn fullscreen_pass(
         queries.pass_began(&mut pass);
     }
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(2, source, &[]);
+    pass.set_bind_group(0, source, &[]);
     pass.draw(0..3, 0..1);
     end_pass(pass, queries);
 }

@@ -481,6 +481,8 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        // The conservative default includes independent group members, which
+        // this renderer draws individually.
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
