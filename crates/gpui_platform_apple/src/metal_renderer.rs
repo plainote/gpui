@@ -615,14 +615,18 @@ impl MetalRenderer {
         self.draw_with_resize_extent(scene, None);
     }
 
-    pub fn draw_with_resize_extent(&mut self, scene: &Scene, resize_extent: Option<Size<DevicePixels>>) {
+    pub fn draw_with_resize_extent(
+        &mut self,
+        scene: &Scene,
+        resize_extent: Option<Size<DevicePixels>>,
+    ) -> bool {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return;
+                return false;
             }
         };
         // Native views sit beneath the layer, so it can only be opaque, and
@@ -637,7 +641,7 @@ impl MetalRenderer {
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
             );
-            return;
+            return false;
         };
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
@@ -656,7 +660,7 @@ impl MetalRenderer {
                 log::debug!(
                     "resize extent mismatch: viewport {expected:?}, layer {layer_size:?}, drawable {viewport_size:?}"
                 );
-                return;
+                return false;
             }
         }
 
@@ -664,7 +668,7 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return;
+                return false;
             }
         };
 
@@ -695,6 +699,7 @@ impl MetalRenderer {
             self.count(&command_buffer);
             command_buffer.commit();
         }
+        true
     }
 
     fn render_frame(

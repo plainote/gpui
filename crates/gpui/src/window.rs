@@ -2359,7 +2359,8 @@ impl Window {
                 // A size asked for with this frame (by an update or a callback above) is set
                 // right before the draw, outside any update: it runs the resize callback.
                 let mut resized = false;
-                if next_frame_resize.take() {
+                // A native retry can carry a resize rolled back after a failed submission.
+                if next_frame_resize.take() || request_frame_options.require_presentation {
                     match handle.update(&mut cx, |_, window, _| {
                         window.platform_window.next_frame_resize()
                     }) {
