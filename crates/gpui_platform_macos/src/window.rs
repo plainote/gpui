@@ -3938,13 +3938,15 @@ fn begin_frame_resize(state: &Rc<Mutex<MacWindowState>>) -> bool {
     true
 }
 
-/// Commit after GPUI presents and restore the view's normal AppKit redraw policy.
+/// Commit and flush after GPUI presents, then restore the view's AppKit redraw policy.
 fn end_frame_resize(state: &Rc<Mutex<MacWindowState>>) {
     let restore_redraw = state.lock().restore_resize_redraw.take();
     if let Some(restore_redraw) = restore_redraw {
         // SAFETY: begin_frame_resize opened this transaction on the same thread.
         unsafe {
             let _: () = msg_send![class!(CATransaction), commit];
+            // Send the enclosing implicit transaction before the run loop's next flush.
+            let _: () = msg_send![class!(CATransaction), flush];
         }
         restore_redraw();
         state.lock().renderer.set_completes_before_present(false);
