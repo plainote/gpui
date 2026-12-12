@@ -1531,6 +1531,7 @@ impl WgpuRendererCore {
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
+            let mut pyramid_dirty = true;
             for batch in scene.batches() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
@@ -1560,23 +1561,27 @@ impl WgpuRendererCore {
                             &mut pass,
                         )
                     }
-                    PrimitiveBatch::Glass { range, .. } => {
+                    PrimitiveBatch::Glass { range, blur } => {
                         let targets = glass_targets.context("glass frame target missing")?;
                         let instances = instance_bindings
                             .glass
                             .as_ref()
                             .context("glass instances missing")?;
-                        end_pass(pass, &mut queries);
-                        targets.blur(&mut encoder, &resources.pipelines.glass, &mut queries);
-                        pass = begin_scene_pass(
-                            &mut encoder,
-                            color_view,
-                            depth_view,
-                            None,
-                            true,
-                            &mut queries,
-                        );
-                        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                        pyramid_dirty |= blur;
+                        if pyramid_dirty {
+                            end_pass(pass, &mut queries);
+                            targets.blur(&mut encoder, &resources.pipelines.glass, &mut queries);
+                            pyramid_dirty = false;
+                            pass = begin_scene_pass(
+                                &mut encoder,
+                                color_view,
+                                depth_view,
+                                None,
+                                true,
+                                &mut queries,
+                            );
+                            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                        }
                         pass.set_viewport(
                             0.,
                             0.,
