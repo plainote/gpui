@@ -3512,31 +3512,44 @@ extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     }
 }
 
-// Update the window scale factor and drawable size, and call the resize callback if any.
+// Update the layer outside the window lock: AppKit/Core Animation can call back into the view.
 fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
-    let mut lock = window_state.as_ref().lock();
-    let scale_factor = lock.scale_factor();
-    let size = lock.content_size();
-    let drawable_size = size.to_device_pixels(scale_factor);
-    let layer = lock.renderer.layer_ptr().cast::<AnyObject>();
-    if !layer.is_null() {
-        unsafe {
-            let _: () = msg_send![
-                layer,
-                setContentsScale: scale_factor as f64
-            ];
+    update_window_drawable_size(window_state, true);
+}
+
+fn update_window_drawable_size(window_state: &Rc<Mutex<MacWindowState>>, update_scale: bool) {
+    let (window, view, layer, callback) = {
+        let mut state = window_state.lock();
+        // SAFETY: The state owns a live GPUI NSView.
+        let view = unsafe { state.native_view.cast::<NSView>().as_ref() }.retain();
+        (
+            state.native_window().retain(),
+            view,
+            state.renderer.layer().map(Message::retain),
+            state.resize_callback.take(),
+        )
+    };
+    let content_size = || window.contentView().map_or_default(|view| view.frame().size);
+    let to_pixels = |size: NSSize| gpui::size(px(size.width as f32), px(size.height as f32));
+    let scale_factor = || get_scale_factor(Retained::as_ptr(&window).cast_mut().cast());
+
+    if let Some(layer) = layer {
+        let scale_factor = scale_factor();
+        let extent = if update_scale { content_size() } else { view.frame().size };
+        let drawable_size = to_pixels(extent).to_device_pixels(scale_factor);
+        if update_scale {
+            layer.setContentsScale(f64::from(scale_factor));
         }
+        layer.setDrawableSize(NSSize::new(
+            f64::from(drawable_size.width.0),
+            f64::from(drawable_size.height.0),
+        ));
     }
 
-    lock.renderer.update_drawable_size(drawable_size);
-
-    if let Some(mut callback) = lock.resize_callback.take() {
-        let content_size = lock.content_size();
-        let scale_factor = lock.scale_factor();
-        drop(lock);
-        callback(content_size, scale_factor);
-        window_state.as_ref().lock().resize_callback = Some(callback);
-    };
+    if let Some(mut callback) = callback {
+        callback(to_pixels(content_size()), scale_factor());
+        window_state.lock().resize_callback = Some(callback);
+    }
 }
 
 extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3711,41 +3724,18 @@ extern "C" fn view_did_change_backing_properties(this: &AnyObject, _: Sel) {
 }
 
 extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
-    fn convert(value: NSSize) -> Size<Pixels> {
-        Size {
-            width: px(value.width as f32),
-            height: px(value.height as f32),
-        }
-    }
-
+    // SAFETY: This callback runs on a live instance of the GPUI NSView subclass.
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-
-    let new_size = convert(size);
-    let old_size = unsafe {
-        let old_frame: NSRect = msg_send![this, frame];
-        convert(old_frame.size)
-    };
-
-    if old_size == new_size {
-        return;
-    }
-
+    // SAFETY: The receiver is an NSView and the superclass implements setFrameSize:.
     unsafe {
+        let old_frame: NSRect = msg_send![this, frame];
+        if old_frame.size == size {
+            return;
+        }
         let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
     }
 
-    let scale_factor = lock.scale_factor();
-    let drawable_size = new_size.to_device_pixels(scale_factor);
-    lock.renderer.update_drawable_size(drawable_size);
-
-    if let Some(mut callback) = lock.resize_callback.take() {
-        let content_size = lock.content_size();
-        let scale_factor = lock.scale_factor();
-        drop(lock);
-        callback(content_size, scale_factor);
-        window_state.lock().resize_callback = Some(callback);
-    };
+    update_window_drawable_size(&window_state, false);
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
