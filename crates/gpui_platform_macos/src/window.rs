@@ -2286,6 +2286,14 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
+        let viewport = {
+            let state = self.0.lock();
+            state.content_size().to_device_pixels(state.scale_factor())
+        };
+        self.draw_with_viewport(scene, viewport);
+    }
+
+    fn draw_with_viewport(&self, scene: &gpui::Scene, viewport: Size<gpui::DevicePixels>) {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
@@ -2293,7 +2301,11 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        if this.restore_resize_redraw.is_some() {
+            this.renderer.draw_with_resize_extent(scene, Some(viewport));
+        } else {
+            this.renderer.draw(scene);
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }

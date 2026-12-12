@@ -612,6 +612,10 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_with_resize_extent(scene, None);
+    }
+
+    pub fn draw_with_resize_extent(&mut self, scene: &Scene, resize_extent: Option<Size<DevicePixels>>) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -643,7 +647,20 @@ impl MetalRenderer {
             (texture.height() as i32).into(),
         );
 
-        let command_buffer = match self.render_frame(scene, &drawable.texture(), viewport_size) {
+        if let Some(expected) = resize_extent {
+            let layer_size = layer.drawableSize();
+            if viewport_size != expected
+                || layer_size.width != f64::from(expected.width.0)
+                || layer_size.height != f64::from(expected.height.0)
+            {
+                log::debug!(
+                    "resize extent mismatch: viewport {expected:?}, layer {layer_size:?}, drawable {viewport_size:?}"
+                );
+                return;
+            }
+        }
+
+        let command_buffer = match self.render_frame(scene, &texture, viewport_size) {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");

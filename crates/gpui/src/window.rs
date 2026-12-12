@@ -4428,7 +4428,10 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        self.platform_window.draw(&self.rendered_frame.scene);
+        self.platform_window.draw_with_viewport(
+            &self.rendered_frame.scene,
+            self.viewport_size.to_device_pixels(self.scale_factor),
+        );
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
