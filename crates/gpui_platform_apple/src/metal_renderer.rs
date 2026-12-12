@@ -2200,6 +2200,45 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn glass_opaque_hub_supplies_tint_at_the_translucent_member() -> Result<()> {
+        let viewport = size(DevicePixels(64), DevicePixels(32));
+        let rect = |x, width| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(0.)),
+            size: size(ScaledPixels(width), ScaledPixels(32.)),
+        };
+        let hub = Glass {
+            order: 0,
+            pad: 1,
+            bounds: rect(0., 32.),
+            content_mask: ContentMask {
+                bounds: rect(0., 64.),
+            },
+            corner_radius: ScaledPixels(0.),
+            bezel: ScaledPixels(0.),
+            refraction: ScaledPixels(0.),
+            rim: 0.,
+            tint: gpui::black(),
+            dispersion: 0.,
+            frost: 1.,
+            pad2: [0; 2],
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(hub);
+        scene.insert_primitive(Glass {
+            bounds: rect(30., 32.),
+            tint: gpui::red().opacity(0.5),
+            ..hub
+        });
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.get_pixel(45, 16).0, [0, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn glass_excludes_opaque_quads_painted_later() -> Result<()> {
         let bounds = Bounds {
             origin: Point::default(),
