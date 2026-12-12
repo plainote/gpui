@@ -45,6 +45,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Add `Window::paint_glass_styled` with configurable dispersion and frost on Metal.
 - gpui: Add `Window::paint_glass_fused` to join glass shapes on Metal.
 - gpui: Add `Window::paint_glass` for a refracted backdrop on Metal, with a flat tint on wgpu and Direct3D 11.
+- gpui: Build synthetic accessibility subtrees and inspect accessibility updates in window tests.
 
 ### Changed
 

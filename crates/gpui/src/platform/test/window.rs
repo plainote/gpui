@@ -20,6 +20,7 @@ use std::{
 
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    a11y_tree: Option<accesskit::TreeUpdate>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -101,11 +102,7 @@ impl TestWindow {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_accessibility_activation(&self) {
-        let callbacks = self.0.lock().a11y_callbacks.take();
-        if let Some(callbacks) = callbacks {
-            (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
-        }
+        self.simulate_a11y_activation();
     }
 
     pub(crate) fn new(
@@ -121,6 +118,7 @@ impl TestWindow {
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
+            a11y_tree: None,
             bounds: params.bounds,
             display,
             platform,
@@ -266,6 +264,44 @@ impl TestWindow {
         self.0.lock().text_input_state_changes.clone()
     }
 
+    /// Simulates a screen reader connecting. Like a real adapter, this returns
+    /// a placeholder tree at once, and the window sends the full tree with its
+    /// next frame.
+    pub fn simulate_a11y_activation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        if let Some(callbacks) = callbacks {
+            let tree = (callbacks.activation)();
+            let mut state = self.0.lock();
+            state.a11y_callbacks = Some(callbacks);
+            if tree.is_some() {
+                state.a11y_tree = tree;
+            }
+        }
+    }
+
+    /// Simulate the assistive technology deactivating.
+    pub fn simulate_a11y_deactivation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        if let Some(callbacks) = callbacks {
+            (callbacks.deactivation)();
+            self.0.lock().a11y_callbacks = Some(callbacks);
+        }
+    }
+
+    /// Simulate an action from assistive technology.
+    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        if let Some(callbacks) = callbacks {
+            (callbacks.action)(request);
+            self.0.lock().a11y_callbacks = Some(callbacks);
+        }
+    }
+
+    /// Returns the last accessibility tree update sent to this test window.
+    pub fn a11y_tree(&self) -> Option<accesskit::TreeUpdate> {
+        self.0.lock().a11y_tree.clone()
+    }
+
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
         let mut lock = self.0.lock();
@@ -402,6 +438,10 @@ impl TestWindow {
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        self.0.lock().a11y_tree = Some(tree_update);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
