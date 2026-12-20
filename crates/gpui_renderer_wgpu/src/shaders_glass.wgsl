@@ -16,7 +16,34 @@ struct Glass {
     dispersion: f32,
     frost: f32,
     padding: vec2<u32>,
+    optics: GlassOptics,
 }
+
+// Patch 0014: gpui::GlassOptics. A term draws only when its bit is set in `terms`.
+struct GlassOptics {
+    saturation: f32,
+    range_low: f32,
+    range_high: f32,
+    blur_radius: f32,
+    rim_blur: f32,
+    rim_width: f32,
+    rim_base: f32,
+    rim_key: f32,
+    rim_fill: f32,
+    rim_glow: f32,
+    rim_dark: f32,
+    light_x: f32,
+    light_y: f32,
+    corner_smoothing: f32,
+    lens_profile: f32,
+    terms: u32,
+}
+
+const GLASS_TERM_TONE: u32 = 1u;
+const GLASS_TERM_BLUR: u32 = 2u;
+const GLASS_TERM_RIM: u32 = 4u;
+const GLASS_TERM_CORNERS: u32 = 8u;
+const GLASS_TERM_LENS: u32 = 16u;
 
 @group(0) @binding(0) var t_glass_source: texture_2d<f32>;
 @group(0) @binding(1) var s_glass_source: sampler;
@@ -72,7 +99,44 @@ fn glass_fuse(g: Glass) -> f32 {
     return f32(g.pad >> 8u) / 16.0;
 }
 
+// Patch 0014: continuous corners, as `glass_squircle` in shaders.metal.
+fn glass_squircle(p: vec2<f32>, g: Glass) -> vec4<f32> {
+    let half_size = g.bounds.size * 0.5;
+    let s = saturate(g.optics.corner_smoothing);
+    let short_half = min(half_size.x, half_size.y);
+    let radius = min(g.corner_radius, short_half);
+    let want = radius * (1.0 + 0.35 * s);
+    let k = saturate((short_half - radius) / max(want - radius, 0.01));
+    let extent = max(mix(radius, want, k), 0.01);
+    let exponent = mix(2.0, 2.0 + 0.83 * s, k);
+    let rel = p - (g.bounds.origin + half_size);
+    let sign_rel = select(vec2<f32>(-1.0), vec2<f32>(1.0), rel >= vec2<f32>(0.0));
+    let q = abs(rel) - (half_size - extent);
+    if (q.x > 0.0 && q.y > 0.0) {
+        let u = q / extent;
+        let l = pow(pow(u.x, exponent) + pow(u.y, exponent), 1.0 / exponent);
+        let grad = vec2<f32>(pow(u.x, exponent - 1.0), pow(u.y, exponent - 1.0)) * pow(l, 1.0 - exponent) / extent;
+        let gl = max(length(grad), 1e-5);
+        return vec4<f32>((l - 1.0) / gl, sign_rel * grad / gl, 0.0);
+    }
+    let normal = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+    return vec4<f32>(max(q.x, q.y) - extent, normal * sign_rel, 0.0);
+}
+
+fn glass_bend(edge: f32, p: f32) -> f32 {
+    return 1.0 - pow(saturate(1.0 - pow(edge, p)), 1.0 / p);
+}
+
+fn glass_tone(c: vec3<f32>, o: GlassOptics) -> vec3<f32> {
+    let l = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    let saturated = max(mix(vec3<f32>(l), c, o.saturation), vec3<f32>(0.0));
+    return o.range_low + saturated * (o.range_high - o.range_low);
+}
+
 fn glass_edge(p: vec2<f32>, g: Glass) -> vec4<f32> {
+    if ((g.optics.terms & GLASS_TERM_CORNERS) != 0u) {
+        return glass_squircle(p, g);
+    }
     let half_size = g.bounds.size * 0.5;
     let rel = p - (g.bounds.origin + half_size);
     let radius = min(g.corner_radius, min(half_size.x, half_size.y));
@@ -191,7 +255,10 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
 
     // 1 on the rim, 0 once past the bezel; a circular profile, like a lens edge.
     let edge = saturate(1.0 + d / max(g.bezel, 1.0));
-    let bend = 1.0 - sqrt(saturate(1.0 - edge * edge));
+    var bend = 1.0 - sqrt(saturate(1.0 - edge * edge));
+    if ((g.optics.terms & GLASS_TERM_LENS) != 0u) {
+        bend = glass_bend(edge, g.optics.lens_profile);
+    }
 
     var color = tint.rgb;
     if (!opaque) {
@@ -211,14 +278,42 @@ fn fs_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             textureSampleLevel(t_glass_light, s_sprite, uv, 0.0).g,
             textureSampleLevel(t_glass_light, s_sprite, uv - dispersion, 0.0).b,
         );
-        color = mix(mix(clear, frosted, saturate(g.frost)), tint.rgb, saturate(tint.a / opacity));
+        var frost = saturate(g.frost);
+        if ((g.optics.terms & GLASS_TERM_BLUR) != 0u) {
+            if (g.optics.blur_radius >= 0.0) {
+                // wgpu binds only the first and the full level (patch 0005), so a
+                // radius blends those two by its level position: 0 at one pixel, 1 at
+                // the full blur's nominal 16. Metal samples the levels between.
+                let radius = g.optics.blur_radius * mix(1.0, g.optics.rim_blur, edge);
+                frost = clamp(log2(max(radius, 1.0)), 0.0, 4.0) * 0.25;
+            } else {
+                frost *= mix(1.0, g.optics.rim_blur, edge);
+            }
+        }
+        var seen = mix(clear, frosted, frost);
+        if ((g.optics.terms & GLASS_TERM_TONE) != 0u) {
+            seen = glass_tone(seen, g.optics);
+        }
+        color = mix(seen, tint.rgb, saturate(tint.a / opacity));
     }
 
-    // Rim light from the top left: a hairline plus a soft glow inside the bezel.
-    let facing = dot(n, normalize(vec2<f32>(-0.45, -1.0)));
-    let hairline = saturate(1.0 + d / 1.5);
-    let glow = edge * edge * edge;
-    color += rim * (hairline * (0.25 + 0.5 * abs(facing)) + glow * 0.18 * max(facing, 0.0));
+    if ((g.optics.terms & GLASS_TERM_RIM) == 0u) {
+        // Rim light from the top left: a hairline plus a soft glow inside the bezel.
+        let facing = dot(n, normalize(vec2<f32>(-0.45, -1.0)));
+        let hairline = saturate(1.0 + d / 1.5);
+        let glow = edge * edge * edge;
+        color += rim * (hairline * (0.25 + 0.5 * abs(facing)) + glow * 0.18 * max(facing, 0.0));
+    } else {
+        // Patch 0014: the rim's width, shares, two lights and dark line, as Metal.
+        let o = g.optics;
+        let facing = dot(n, normalize(vec2<f32>(o.light_x, o.light_y)));
+        let hairline = saturate(1.0 + d / o.rim_width);
+        let glow = edge * edge * edge;
+        let lit = o.rim_base + o.rim_key * max(facing, 0.0) + o.rim_fill * max(-facing, 0.0);
+        let dark = saturate(1.0 - abs(-d - 1.25 * o.rim_width) / (0.75 * o.rim_width));
+        color *= 1.0 - o.rim_dark * dark * saturate(rim);
+        color += rim * (hairline * lit + glow * o.rim_glow * max(facing, 0.0));
+    }
 
     return blend_color(vec4<f32>(saturate(color), 1.0), coverage);
 }

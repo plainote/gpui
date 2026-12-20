@@ -43,6 +43,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui: Add `Window::paint_glass_styled` with configurable dispersion and frost on Metal, wgpu and Direct3D 11.
+- gpui: Add `GlassStyle` saturation, brightness range, blur radius, rim width, shares, lights and dark line, continuous corners and lens profile. Their defaults draw as before. Metal draws all of them; wgpu and Direct3D 11 blend a blur radius between their two pyramid levels.
 - gpui: Add `Window::paint_glass_fused` to join glass shapes on Metal and wgpu.
 - gpui: Add `Window::paint_glass` for a refracted backdrop on macOS Metal, wgpu and Direct3D 11, with a flat tint on iOS.
 - gpui: Build synthetic accessibility subtrees and inspect accessibility updates in window tests.

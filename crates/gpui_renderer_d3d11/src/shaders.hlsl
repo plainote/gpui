@@ -1431,6 +1431,32 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
 // sampler; the glass pass reads the full blur from t_sprite, its shapes from
 // t1 and the first, lightly blurred level from t4.
 
+// Patch 0014: gpui::GlassOptics. A term draws only when its bit is set in `terms`.
+struct GlassOptics {
+    float saturation;
+    float range_low;
+    float range_high;
+    float blur_radius;
+    float rim_blur;
+    float rim_width;
+    float rim_base;
+    float rim_key;
+    float rim_fill;
+    float rim_glow;
+    float rim_dark;
+    float light_x;
+    float light_y;
+    float corner_smoothing;
+    float lens_profile;
+    uint terms;
+};
+
+static const uint GLASS_TERM_TONE = 1u;
+static const uint GLASS_TERM_BLUR = 2u;
+static const uint GLASS_TERM_RIM = 4u;
+static const uint GLASS_TERM_CORNERS = 8u;
+static const uint GLASS_TERM_LENS = 16u;
+
 struct Glass {
     uint order;
     uint pad;
@@ -1445,6 +1471,7 @@ struct Glass {
     // 0 samples the first, lightly blurred level (t_light), 1 the full blur.
     float frost;
     uint2 pad2;
+    GlassOptics optics;
 };
 
 StructuredBuffer<Glass> glass_shapes: register(t1);
@@ -1522,6 +1549,41 @@ GlassVertexOutput glass_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV
     return output;
 }
 
+// Patch 0014: continuous corners, as `glass_squircle` in shaders.metal.
+float3 glass_squircle(float2 p, Glass g) {
+    float2 half_size = g.bounds.size * 0.5;
+    float s = saturate(g.optics.corner_smoothing);
+    float short_half = min(half_size.x, half_size.y);
+    float radius = min(g.corner_radius, short_half);
+    float want = radius * (1.0 + 0.35 * s);
+    float k = saturate((short_half - radius) / max(want - radius, 0.01));
+    float extent = max(lerp(radius, want, k), 0.01);
+    float exponent = lerp(2.0, 2.0 + 0.83 * s, k);
+    float2 rel = p - (g.bounds.origin + half_size);
+    float2 sign_rel = float2(rel.x >= 0.0 ? 1.0 : -1.0, rel.y >= 0.0 ? 1.0 : -1.0);
+    float2 q = abs(rel) - (half_size - extent);
+    if (q.x > 0.0 && q.y > 0.0) {
+        float2 u = q / extent;
+        float l = pow(pow(u.x, exponent) + pow(u.y, exponent), 1.0 / exponent);
+        float2 grad = float2(pow(u.x, exponent - 1.0), pow(u.y, exponent - 1.0)) *
+                      pow(l, 1.0 - exponent) / extent;
+        float gl = max(length(grad), 1e-5);
+        return float3((l - 1.0) / gl, sign_rel * grad / gl);
+    }
+    float2 n = q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
+    return float3(max(q.x, q.y) - extent, n * sign_rel);
+}
+
+float glass_bend(float edge, float p) {
+    return 1.0 - pow(saturate(1.0 - pow(edge, p)), 1.0 / p);
+}
+
+float3 glass_tone(float3 c, GlassOptics o) {
+    float l = dot(c, float3(0.299, 0.587, 0.114));
+    c = max(lerp(float3(l, l, l), c, o.saturation), 0.0);
+    return o.range_low + c * (o.range_high - o.range_low);
+}
+
 float4 glass_fragment(GlassFragmentInput input): SV_Target {
     Glass g = glass_shapes[input.glass_id];
 
@@ -1533,6 +1595,11 @@ float4 glass_fragment(GlassFragmentInput input): SV_Target {
     float2 q = abs(rel) - (half_size - radius);
     // Signed distance to the rounded rectangle; negative inside.
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    float3 squircle = float3(0.0, 0.0, 0.0);
+    if ((g.optics.terms & GLASS_TERM_CORNERS) != 0u) {
+        squircle = glass_squircle(p, g);
+        d = squircle.x;
+    }
     float coverage = saturate(0.5 - d);
     if (coverage <= 0.0) {
         return float4(0.0, 0.0, 0.0, 0.0);
@@ -1545,10 +1612,16 @@ float4 glass_fragment(GlassFragmentInput input): SV_Target {
         n = normalize(q);
     }
     n *= float2(rel.x >= 0.0 ? 1.0 : -1.0, rel.y >= 0.0 ? 1.0 : -1.0);
+    if ((g.optics.terms & GLASS_TERM_CORNERS) != 0u) {
+        n = squircle.yz;
+    }
 
     // 1 on the rim, 0 once past the bezel; a circular profile, like a lens edge.
     float edge = saturate(1.0 + d / max(g.bezel, 1.0));
     float bend = 1.0 - sqrt(saturate(1.0 - edge * edge));
+    if ((g.optics.terms & GLASS_TERM_LENS) != 0u) {
+        bend = glass_bend(edge, g.optics.lens_profile);
+    }
 
     float2 viewport = global_viewport_size;
     float2 offset = -n * bend * g.refraction;
@@ -1565,15 +1638,42 @@ float4 glass_fragment(GlassFragmentInput input): SV_Target {
         t_light.SampleLevel(s_sprite, uv, 0.0).g,
         t_light.SampleLevel(s_sprite, uv - dispersion, 0.0).b
     );
-    float3 color = lerp(clear, frosted, saturate(g.frost));
+    float frost = saturate(g.frost);
+    if ((g.optics.terms & GLASS_TERM_BLUR) != 0u) {
+        if (g.optics.blur_radius >= 0.0) {
+            // Direct3D binds only the first and the full level, so a radius blends
+            // those two by its level position: 0 at one pixel, 1 at the full blur's
+            // nominal 16. Metal samples the levels between.
+            float radius = g.optics.blur_radius * lerp(1.0, g.optics.rim_blur, edge);
+            frost = clamp(log2(max(radius, 1.0)), 0.0, 4.0) * 0.25;
+        } else {
+            frost *= lerp(1.0, g.optics.rim_blur, edge);
+        }
+    }
+    float3 color = lerp(clear, frosted, frost);
+    if ((g.optics.terms & GLASS_TERM_TONE) != 0u) {
+        color = glass_tone(color, g.optics);
+    }
 
     color = lerp(color, tint.rgb, tint.a);
 
-    // Rim light from the top left: a hairline plus a soft glow inside the bezel.
-    float facing = dot(n, normalize(float2(-0.45, -1.0)));
-    float hairline = saturate(1.0 + d / 1.5);
-    float glow = edge * edge * edge;
-    color += g.rim * (hairline * (0.25 + 0.5 * abs(facing)) + glow * 0.18 * max(facing, 0.0));
+    if ((g.optics.terms & GLASS_TERM_RIM) == 0u) {
+        // Rim light from the top left: a hairline plus a soft glow inside the bezel.
+        float facing = dot(n, normalize(float2(-0.45, -1.0)));
+        float hairline = saturate(1.0 + d / 1.5);
+        float glow = edge * edge * edge;
+        color += g.rim * (hairline * (0.25 + 0.5 * abs(facing)) + glow * 0.18 * max(facing, 0.0));
+    } else {
+        // Patch 0014: the rim's width, shares, two lights and dark line, as Metal.
+        GlassOptics o = g.optics;
+        float facing = dot(n, normalize(float2(o.light_x, o.light_y)));
+        float hairline = saturate(1.0 + d / o.rim_width);
+        float glow = edge * edge * edge;
+        float lit = o.rim_base + o.rim_key * max(facing, 0.0) + o.rim_fill * max(-facing, 0.0);
+        float dark = saturate(1.0 - abs(-d - 1.25 * o.rim_width) / (0.75 * o.rim_width));
+        color *= 1.0 - o.rim_dark * dark * saturate(g.rim);
+        color += g.rim * (hairline * lit + glow * o.rim_glow * max(facing, 0.0));
+    }
 
     // The blend state is straight alpha (SRC_ALPHA, INV_SRC_ALPHA).
     return float4(saturate(color), coverage);
