@@ -1417,7 +1417,44 @@ struct GlassFragmentInput {
 uint glass_group(Glass g) { return g.pad & 0xffu; }
 float glass_fuse(Glass g) { return float(g.pad >> 8) / GLASS_FUSION_SCALE; }
 
+// Patch 0014: continuous corners. A nominal radius r becomes a superellipse of
+// extent up to 1.35 r and exponent up to 2.83 (they touch a circle of radius r on
+// the diagonal), falling back to the circle where the shape has no room for it.
+// x is the signed distance (exact on the sides, first order in the corners), yz the
+// outward normal. GlassOptics::corner_smoothing scales both towards the circle.
+float3 glass_squircle(float2 p, Glass g) {
+  float2 half_size = float2(g.bounds.size.width, g.bounds.size.height) * 0.5;
+  float2 center = float2(g.bounds.origin.x, g.bounds.origin.y) + half_size;
+  float s = saturate(g.optics.corner_smoothing);
+  float short_half = min(half_size.x, half_size.y);
+  float radius = min(g.corner_radius, short_half);
+  float want = radius * (1. + 0.35 * s);
+  float k = saturate((short_half - radius) / max(want - radius, 0.01));
+  float extent = max(mix(radius, want, k), 0.01);
+  float exponent = mix(2., 2. + 0.83 * s, k);
+  float2 rel = p - center;
+  float2 sign_rel = select(float2(-1.), float2(1.), rel >= 0.);
+  float2 q = abs(rel) - (half_size - extent);
+  if (q.x > 0. && q.y > 0.) {
+    float2 u = q / extent;
+    float l = pow(pow(u.x, exponent) + pow(u.y, exponent), 1. / exponent);
+    float2 grad = float2(pow(u.x, exponent - 1.), pow(u.y, exponent - 1.)) *
+                  pow(l, 1. - exponent) / extent;
+    float gl = max(length(grad), 1e-5);
+    return float3((l - 1.) / gl, sign_rel * grad / gl);
+  }
+  float d = max(q.x, q.y) - extent;
+  float2 n = q.x > q.y ? float2(1., 0.) : float2(0., 1.);
+  return float3(d, n * sign_rel);
+}
+
+// OPTICS is false in glass_fragment, which compiles out every term of patch 0014,
+// and true in glass_optics_fragment, which draws each term whose bit is set.
+template <bool OPTICS>
 float glass_sd(float2 p, Glass g) {
+  if (OPTICS && (g.optics.terms & GLASS_TERM_CORNERS) != 0u) {
+    return glass_squircle(p, g).x;
+  }
   float2 half_size = float2(g.bounds.size.width, g.bounds.size.height) * 0.5;
   float2 center = float2(g.bounds.origin.x, g.bounds.origin.y) + half_size;
   float radius = min(g.corner_radius, min(half_size.x, half_size.y));
@@ -1440,13 +1477,14 @@ float smin_k(float a, float b, float k) {
 // other member fuses with the hub alone, at the member's own distance, and members
 // never fuse with each other: the field is the plain minimum of the hub's union
 // with each member, so two bubbles rising side by side each get their own neck.
+template <bool OPTICS>
 float glass_field(float2 p, const device Glass *glass, uint2 range, uint hub) {
   uint group = glass_group(glass[hub]);
-  float d_hub = glass_sd(p, glass[hub]);
+  float d_hub = glass_sd<OPTICS>(p, glass[hub]);
   float d = d_hub;
   for (uint i = hub + 1; i < range.y; i++) {
     if (glass_group(glass[i]) == group) {
-      d = min(d, smin_k(d_hub, glass_sd(p, glass[i]), glass_fuse(glass[i])));
+      d = min(d, smin_k(d_hub, glass_sd<OPTICS>(p, glass[i]), glass_fuse(glass[i])));
     }
   }
   return d;
@@ -1511,23 +1549,44 @@ vertex GlassVertexOutput glass_vertex(uint vertex_id [[vertex_id]],
   return output;
 }
 
-fragment float4 glass_fragment(GlassFragmentInput input [[stage_in]],
-                               const device Glass *glass [[buffer(GlassInputIndex_Glass)]],
-                               constant Size_DevicePixels *viewport_size
-                               [[buffer(GlassInputIndex_ViewportSize)]],
-                               texture2d<float> blurred
-                               [[texture(GlassInputIndex_Blurred)]],
-                               constant uint2 *range
-                               [[buffer(GlassInputIndex_Range)]],
-                               texture2d<float> light
-                               [[texture(GlassInputIndex_Light)]]) {
+// Patch 0014: the edge lens' profile. 1 at the outline (edge = 1), 0 once past the
+// bezel; p = 2 is the quarter circle of patch 0001, a larger p a flatter shoulder.
+float glass_bend(float edge, float p) {
+  return 1. - pow(saturate(1. - pow(edge, p)), 1. / p);
+}
+
+// Patch 0014: saturation first, then the brightness mapped into a range, as a
+// system material lifts colour and adjusts luminosity rather than greying it.
+float3 glass_tone(float3 c, GlassOptics o) {
+  float l = dot(c, float3(0.299, 0.587, 0.114));
+  c = max(mix(float3(l), c, o.saturation), 0.);
+  return o.range_low + c * (o.range_high - o.range_low);
+}
+
+// Patch 0014: three taps of one pyramid level, with the colour fringe.
+float3 glass_taps(texture2d<float> t, float2 uv, float2 dispersion) {
+  constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+  return float3(t.sample(s, uv + dispersion, level(0)).r,
+                t.sample(s, uv, level(0)).g,
+                t.sample(s, uv - dispersion, level(0)).b);
+}
+
+template <bool OPTICS>
+float4 glass_shade(GlassFragmentInput input, const device Glass *glass,
+                   constant Size_DevicePixels *viewport_size, texture2d<float> blurred,
+                   constant uint2 *range, texture2d<float> light, texture2d<float> quarter,
+                   texture2d<float> eighth) {
   constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
   Glass g = glass[input.glass_id];
 
   float2 p = input.position.xy;
   float d;
   float2 n;
-  if (glass_group(g) == 0u) {
+  if (glass_group(g) == 0u && OPTICS && (g.optics.terms & GLASS_TERM_CORNERS) != 0u) {
+    float3 shape = glass_squircle(p, g);
+    d = shape.x;
+    n = shape.yz;
+  } else if (glass_group(g) == 0u) {
     float2 half_size = float2(g.bounds.size.width, g.bounds.size.height) * 0.5;
     float2 center = float2(g.bounds.origin.x, g.bounds.origin.y) + half_size;
     float radius = min(g.corner_radius, min(half_size.x, half_size.y));
@@ -1542,11 +1601,11 @@ fragment float4 glass_fragment(GlassFragmentInput input [[stage_in]],
   } else {
     // The vertex shader drew this quad only for the group's hub.
     uint hub = input.glass_id;
-    d = glass_field(p, glass, *range, hub);
+    d = glass_field<OPTICS>(p, glass, *range, hub);
     // The fused field's gradient, by central differences, is the outward normal.
     float2 e = float2(1., 0.);
-    float2 grad = float2(glass_field(p + e.xy, glass, *range, hub) - glass_field(p - e.xy, glass, *range, hub),
-                         glass_field(p + e.yx, glass, *range, hub) - glass_field(p - e.yx, glass, *range, hub));
+    float2 grad = float2(glass_field<OPTICS>(p + e.xy, glass, *range, hub) - glass_field<OPTICS>(p - e.xy, glass, *range, hub),
+                         glass_field<OPTICS>(p + e.yx, glass, *range, hub) - glass_field<OPTICS>(p - e.yx, glass, *range, hub));
     n = length(grad) > 1e-5 ? normalize(grad) : float2(0., -1.);
   }
   // Apply the element opacity to coverage so fading reveals the backdrop.
@@ -1564,6 +1623,9 @@ fragment float4 glass_fragment(GlassFragmentInput input [[stage_in]],
   // 1 on the rim, 0 once past the bezel; a circular profile, like a lens edge.
   float edge = saturate(1. + d / max(g.bezel, 1.));
   float bend = 1. - sqrt(saturate(1. - edge * edge));
+  if (OPTICS && (g.optics.terms & GLASS_TERM_LENS) != 0u) {
+    bend = glass_bend(edge, g.optics.lens_profile);
+  }
 
   float3 color;
   if (opaque) {
@@ -1577,23 +1639,101 @@ fragment float4 glass_fragment(GlassFragmentInput input [[stage_in]],
     float2 uv = (p + offset) / viewport;
     // A colour fringe along the edge, as a fraction of the refraction.
     float2 dispersion = -n * bend * g.dispersion * g.refraction / viewport;
-    float3 frosted = float3(blurred.sample(s, uv + dispersion).r,
-                            blurred.sample(s, uv).g,
-                            blurred.sample(s, uv - dispersion).b);
-    // Clear glass samples the first, lightly blurred pyramid level instead.
-    float3 clear = float3(light.sample(s, uv + dispersion).r,
-                          light.sample(s, uv).g,
-                          light.sample(s, uv - dispersion).b);
-    color = mix(clear, frosted, saturate(g.frost));
+    if (OPTICS && (g.optics.terms & GLASS_TERM_BLUR) != 0u && g.optics.blur_radius >= 0.) {
+      // Patch 0014: a radius chooses two of four levels and their blend
+      // (GlassOptics::blur_levels): the first, second and third downsample, then the
+      // full blur. Less of it towards the outline, by rim_blur across the bezel.
+      float radius = g.optics.blur_radius * mix(1., g.optics.rim_blur, edge);
+      float level = clamp(log2(max(radius, 1.)), 0., 4.);
+      if (level < 1.) {
+        color = mix(glass_taps(light, uv, dispersion), glass_taps(quarter, uv, dispersion),
+                    level);
+      } else if (level < 2.) {
+        color = mix(glass_taps(quarter, uv, dispersion), glass_taps(eighth, uv, dispersion),
+                    level - 1.);
+      } else {
+        color = mix(glass_taps(eighth, uv, dispersion), glass_taps(blurred, uv, dispersion),
+                    (level - 2.) * 0.5);
+      }
+    } else {
+      float3 frosted = float3(blurred.sample(s, uv + dispersion).r,
+                              blurred.sample(s, uv).g,
+                              blurred.sample(s, uv - dispersion).b);
+      // Clear glass samples the first, lightly blurred pyramid level instead.
+      float3 clear = float3(light.sample(s, uv + dispersion).r,
+                            light.sample(s, uv).g,
+                            light.sample(s, uv - dispersion).b);
+      float frost = saturate(g.frost);
+      if (OPTICS && (g.optics.terms & GLASS_TERM_BLUR) != 0u) {
+        // Patch 0014: frost chooses the blur, less of it towards the outline.
+        frost *= mix(1., g.optics.rim_blur, edge);
+      }
+      color = mix(clear, frosted, frost);
+    }
+    if (OPTICS && (g.optics.terms & GLASS_TERM_TONE) != 0u) {
+      color = glass_tone(color, g.optics);
+    }
     color = mix(color, tint.rgb, tint.a);
   }
 
-  // Rim light from the top left: a hairline plus a soft glow inside the bezel.
-  float facing = dot(n, normalize(float2(-0.45, -1.)));
-  float hairline = saturate(1. + d / 1.5);
-  float glow = edge * edge * edge;
-  color += rim * (hairline * (0.25 + 0.5 * abs(facing)) +
-                    glow * 0.18 * max(facing, 0.));
+  if (!OPTICS || (g.optics.terms & GLASS_TERM_RIM) == 0u) {
+    // Rim light from the top left: a hairline plus a soft glow inside the bezel.
+    float facing = dot(n, normalize(float2(-0.45, -1.)));
+    float hairline = saturate(1. + d / 1.5);
+    float glow = edge * edge * edge;
+    color += rim * (hairline * (0.25 + 0.5 * abs(facing)) +
+                      glow * 0.18 * max(facing, 0.));
+  } else {
+    // Patch 0014: a band rim_width wide inside the outline, a share lit all round and
+    // the rest from the light and the side opposite it, and a dark line inside it.
+    GlassOptics o = g.optics;
+    float facing = dot(n, normalize(float2(o.light_x, o.light_y)));
+    float hairline = saturate(1. + d / o.rim_width);
+    float glow = edge * edge * edge;
+    float lit = o.rim_base + o.rim_key * max(facing, 0.) + o.rim_fill * max(-facing, 0.);
+    // The dark line peaks 1.25 rim widths in, and is gone at half and twice the width.
+    float dark = saturate(1. - abs(-d - 1.25 * o.rim_width) / (0.75 * o.rim_width));
+    // Part of the rim: no rim strength, no line.
+    color *= 1. - o.rim_dark * dark * saturate(rim);
+    color += rim * (hairline * lit + glow * o.rim_glow * max(facing, 0.));
+  }
 
   return float4(saturate(color), coverage);
+}
+
+// A frame whose glass sets no term of patch 0014: the pass as it was, at its old cost.
+fragment float4 glass_fragment(GlassFragmentInput input [[stage_in]],
+                               const device Glass *glass [[buffer(GlassInputIndex_Glass)]],
+                               constant Size_DevicePixels *viewport_size
+                               [[buffer(GlassInputIndex_ViewportSize)]],
+                               texture2d<float> blurred
+                               [[texture(GlassInputIndex_Blurred)]],
+                               constant uint2 *range
+                               [[buffer(GlassInputIndex_Range)]],
+                               texture2d<float> light
+                               [[texture(GlassInputIndex_Light)]],
+                               texture2d<float> quarter
+                               [[texture(GlassInputIndex_Quarter)]],
+                               texture2d<float> eighth
+                               [[texture(GlassInputIndex_Eighth)]]) {
+  return glass_shade<false>(input, glass, viewport_size, blurred, range, light, quarter, eighth);
+}
+
+// A frame in which some glass sets a term of patch 0014 (Glass::uses_optics).
+fragment float4 glass_optics_fragment(GlassFragmentInput input [[stage_in]],
+                                      const device Glass *glass
+                                      [[buffer(GlassInputIndex_Glass)]],
+                                      constant Size_DevicePixels *viewport_size
+                                      [[buffer(GlassInputIndex_ViewportSize)]],
+                                      texture2d<float> blurred
+                                      [[texture(GlassInputIndex_Blurred)]],
+                                      constant uint2 *range
+                                      [[buffer(GlassInputIndex_Range)]],
+                                      texture2d<float> light
+                                      [[texture(GlassInputIndex_Light)]],
+                                      texture2d<float> quarter
+                                      [[texture(GlassInputIndex_Quarter)]],
+                                      texture2d<float> eighth
+                                      [[texture(GlassInputIndex_Eighth)]]) {
+  return glass_shade<true>(input, glass, viewport_size, blurred, range, light, quarter, eighth);
 }
