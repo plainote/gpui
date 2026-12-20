@@ -1444,6 +1444,144 @@ pub struct Glass {
     /// The first word stores the element's transparency as f32 bits.
     /// The remaining word is reserved for GPU instance data.
     pub pad2: [u32; 2],
+    /// The tone, blur, rim, corner and lens terms (patch 0014). The default draws
+    /// as before it.
+    pub optics: GlassOptics,
+}
+
+/// A glass shape's tone, blur radius, rim, corners and lens profile, in device pixels.
+///
+/// A renderer draws a term only when its bit in `terms` is set, and draws the
+/// expression it drew before otherwise, so `GlassOptics::default()` changes no pixel.
+/// [`GlassOptics::with_terms`] sets each bit whose parameters differ from the default.
+#[derive(Debug, Copy, Clone, PartialEq)]
+#[repr(C)]
+pub struct GlassOptics {
+    /// Saturation of the backdrop seen through the glass; 1 leaves it.
+    pub saturation: f32,
+    /// The backdrop's brightness is mapped into `range_low..range_high`.
+    pub range_low: f32,
+    /// See `range_low`.
+    pub range_high: f32,
+    /// Blur radius in device pixels; below zero, `Glass::frost` chooses the blur.
+    pub blur_radius: f32,
+    /// The share of the body's blur at the outline, falling to it across the bezel.
+    pub rim_blur: f32,
+    /// Width of the rim's bright band inside the outline, in device pixels.
+    pub rim_width: f32,
+    /// The share of the rim lit all round.
+    pub rim_base: f32,
+    /// The rim's strength on the side facing the light.
+    pub rim_key: f32,
+    /// The rim's strength on the side away from the light.
+    pub rim_fill: f32,
+    /// A soft glow inside the bezel on the side facing the light.
+    pub rim_glow: f32,
+    /// A dark line just inside the rim, 0 to 1, scaled by the rim's strength.
+    pub rim_dark: f32,
+    /// Direction towards the light, in device space (y down); need not be unit length.
+    pub light_x: f32,
+    /// See `light_x`.
+    pub light_y: f32,
+    /// 0 draws circular corners; 1 draws continuous corners, a superellipse of extent
+    /// 1.35 times the radius and exponent 2.83, where the shape has room.
+    pub corner_smoothing: f32,
+    /// The edge lens' profile: bend = 1 - (1 - edge^p)^(1/p). 2 is a quarter circle.
+    pub lens_profile: f32,
+    /// `GLASS_TERM_*` bits: the terms a renderer draws.
+    pub terms: u32,
+}
+
+/// `GlassOptics::terms`: map brightness into a range and change saturation.
+pub const GLASS_TERM_TONE: u32 = 1;
+/// `GlassOptics::terms`: blur by `blur_radius`, or less at the rim.
+pub const GLASS_TERM_BLUR: u32 = 2;
+/// `GlassOptics::terms`: the rim from its width, shares, lights and dark line.
+pub const GLASS_TERM_RIM: u32 = 4;
+/// `GlassOptics::terms`: continuous corners.
+pub const GLASS_TERM_CORNERS: u32 = 8;
+/// `GlassOptics::terms`: a lens profile other than the quarter circle.
+pub const GLASS_TERM_LENS: u32 = 16;
+/// The rim's width before patch 0014, in device pixels at any scale.
+pub const GLASS_RIM_WIDTH: f32 = 1.5;
+/// The nominal blur radius, in device pixels, of the four pyramid levels a glass
+/// shape can sample by radius: the first downsample (half size), the second and
+/// third, and the full blur. To be measured against a system glass view.
+pub const GLASS_LEVEL_RADII: [f32; 4] = [1., 2., 4., 16.];
+
+impl Default for GlassOptics {
+    fn default() -> Self {
+        Self {
+            saturation: 1.,
+            range_low: 0.,
+            range_high: 1.,
+            blur_radius: -1.,
+            rim_blur: 1.,
+            rim_width: GLASS_RIM_WIDTH,
+            rim_base: 0.25,
+            rim_key: 0.5,
+            rim_fill: 0.5,
+            rim_glow: 0.18,
+            rim_dark: 0.,
+            light_x: -0.45,
+            light_y: -1.,
+            corner_smoothing: 0.,
+            lens_profile: 2.,
+            terms: 0,
+        }
+    }
+}
+
+impl GlassOptics {
+    /// These parameters with each term's bit set when they differ from the default.
+    pub fn with_terms(self) -> Self {
+        let d = Self::default();
+        let mut terms = 0;
+        if (self.saturation, self.range_low, self.range_high)
+            != (d.saturation, d.range_low, d.range_high)
+        {
+            terms |= GLASS_TERM_TONE;
+        }
+        if self.blur_radius >= 0. || self.rim_blur != d.rim_blur {
+            terms |= GLASS_TERM_BLUR;
+        }
+        let rim = |o: &Self| {
+            [
+                o.rim_width,
+                o.rim_base,
+                o.rim_key,
+                o.rim_fill,
+                o.rim_glow,
+                o.rim_dark,
+                o.light_x,
+                o.light_y,
+            ]
+        };
+        if rim(&self) != rim(&d) {
+            terms |= GLASS_TERM_RIM;
+        }
+        if self.corner_smoothing > 0. {
+            terms |= GLASS_TERM_CORNERS;
+        }
+        if self.lens_profile != d.lens_profile {
+            terms |= GLASS_TERM_LENS;
+        }
+        Self { terms, ..self }
+    }
+
+    /// The lower and upper pyramid levels (indices into [`GLASS_LEVEL_RADII`]) a
+    /// blur `radius` in device pixels samples, and the upper level's share. The
+    /// shaders compute the same.
+    pub fn blur_levels(radius: f32) -> (usize, usize, f32) {
+        let level = radius.max(1.).log2().clamp(0., 4.);
+        if level < 1. {
+            (0, 1, level)
+        } else if level < 2. {
+            (1, 2, level - 1.)
+        } else {
+            (2, 3, (level - 2.) / 2.)
+        }
+    }
 }
 
 /// Downsampling reaches half a destination texel on each axis.
@@ -1605,6 +1743,63 @@ pub struct GlassStyle {
     pub dispersion: f32,
     /// 0 is clear (a light blur), 1 fully frosted (Metal only).
     pub frost: f32,
+    /// Saturation of the backdrop seen through the glass; 1 leaves it.
+    pub saturation: f32,
+    /// The backdrop's brightness is mapped into this range, before the tint.
+    pub brightness_range: [f32; 2],
+    /// Blur radius; `None` lets `frost` choose, as before.
+    pub blur_radius: Option<Pixels>,
+    /// The share of the body's blur at the outline, falling to it across the bezel.
+    pub rim_blur: f32,
+    /// Width of the rim's bright band; `None` is a hairline of 1.5 device pixels.
+    pub rim_width: Option<Pixels>,
+    /// The share of the rim lit all round.
+    pub rim_base: f32,
+    /// The rim's strength on the side facing the light.
+    pub rim_key: f32,
+    /// The rim's strength on the side away from the light.
+    pub rim_fill: f32,
+    /// A soft glow inside the bezel on the side facing the light.
+    pub rim_glow: f32,
+    /// A dark line just inside the rim, 0 to 1, scaled by the rim's strength.
+    pub rim_dark: f32,
+    /// Direction towards the light (y down); need not be unit length.
+    pub light: [f32; 2],
+    /// 0 is circular corners, 1 continuous corners (a superellipse).
+    pub corner_smoothing: f32,
+    /// The edge lens' profile exponent: 2 is a quarter circle.
+    pub lens_profile: f32,
+}
+
+impl GlassStyle {
+    /// The shape's optics in device pixels at `scale_factor`, with their term bits.
+    pub fn optics(&self, scale_factor: f32) -> GlassOptics {
+        let d = GlassOptics::default();
+        GlassOptics {
+            saturation: self.saturation.max(0.),
+            range_low: self.brightness_range[0],
+            range_high: self.brightness_range[1],
+            blur_radius: self
+                .blur_radius
+                .map_or(d.blur_radius, |r| f32::from(r).max(0.) * scale_factor),
+            rim_blur: self.rim_blur.clamp(0., 1.),
+            rim_width: self
+                .rim_width
+                .map_or(d.rim_width, |w| (f32::from(w) * scale_factor).max(0.5)),
+            rim_base: self.rim_base,
+            rim_key: self.rim_key,
+            rim_fill: self.rim_fill,
+            rim_glow: self.rim_glow,
+            rim_dark: self.rim_dark.clamp(0., 1.),
+            light_x: self.light[0],
+            light_y: self.light[1],
+            corner_smoothing: self.corner_smoothing.clamp(0., 1.),
+            // The profile's exponent stays in a range where pow is well behaved.
+            lens_profile: self.lens_profile.clamp(0.5, 8.),
+            terms: 0,
+        }
+        .with_terms()
+    }
 }
 
 impl Default for GlassStyle {
@@ -1619,6 +1814,19 @@ impl Default for GlassStyle {
             fuse: Pixels::ZERO,
             dispersion: 0.12,
             frost: 1.,
+            saturation: 1.,
+            brightness_range: [0., 1.],
+            blur_radius: None,
+            rim_blur: 1.,
+            rim_width: None,
+            rim_base: 0.25,
+            rim_key: 0.5,
+            rim_fill: 0.5,
+            rim_glow: 0.18,
+            rim_dark: 0.,
+            light: [-0.45, -1.],
+            corner_smoothing: 0.,
+            lens_profile: 2.,
         }
     }
 }
@@ -1982,6 +2190,7 @@ mod glass_tests {
             dispersion: 0.,
             frost: 0.,
             pad2: [0; 2],
+            optics: GlassOptics::default(),
         }
     }
 
@@ -2205,5 +2414,278 @@ mod glass_tests {
         assert!(with(1., 0.).is_opaque());
         assert!(!with(0.75, 1.).is_opaque());
         assert!(!with(0.75, 0.5).is_opaque());
+    }
+}
+
+#[cfg(test)]
+mod glass_optics_tests {
+    //! Patch 0014's shader math, mirrored line for line from `glass_squircle`,
+    //! `glass_bend` and `glass_tone` in shaders.metal (the WGSL and HLSL copies
+    //! are the same expressions), checked against values worked by hand.
+    use super::*;
+
+    fn saturate(x: f32) -> f32 {
+        x.clamp(0., 1.)
+    }
+
+    fn mix(a: f32, b: f32, t: f32) -> f32 {
+        a + (b - a) * t
+    }
+
+    /// `glass_squircle`: the signed distance and outward normal at `p`, relative to
+    /// the centre of a shape of `half` size.
+    fn squircle(p: [f32; 2], half: [f32; 2], corner: f32, smoothing: f32) -> (f32, [f32; 2]) {
+        let s = saturate(smoothing);
+        let short_half = half[0].min(half[1]);
+        let radius = corner.min(short_half);
+        let want = radius * (1. + 0.35 * s);
+        let k = saturate((short_half - radius) / (want - radius).max(0.01));
+        let extent = mix(radius, want, k).max(0.01);
+        let exponent = mix(2., 2. + 0.83 * s, k);
+        let sign = p.map(|v| if v >= 0. { 1. } else { -1. });
+        let q = [
+            p[0].abs() - (half[0] - extent),
+            p[1].abs() - (half[1] - extent),
+        ];
+        if q[0] > 0. && q[1] > 0. {
+            let u = q.map(|v| v / extent);
+            let l = (u[0].powf(exponent) + u[1].powf(exponent)).powf(1. / exponent);
+            let g = u.map(|v| v.powf(exponent - 1.) * l.powf(1. - exponent) / extent);
+            let gl = (g[0] * g[0] + g[1] * g[1]).sqrt().max(1e-5);
+            return ((l - 1.) / gl, [sign[0] * g[0] / gl, sign[1] * g[1] / gl]);
+        }
+        let n = if q[0] > q[1] { [1., 0.] } else { [0., 1.] };
+        (q[0].max(q[1]) - extent, [n[0] * sign[0], n[1] * sign[1]])
+    }
+
+    /// Patch 0001's circular rounded rectangle.
+    fn circle(p: [f32; 2], half: [f32; 2], corner: f32) -> f32 {
+        let radius = corner.min(half[0].min(half[1]));
+        let q = [
+            p[0].abs() - (half[0] - radius),
+            p[1].abs() - (half[1] - radius),
+        ];
+        (q[0].max(0.).powi(2) + q[1].max(0.).powi(2)).sqrt() + q[0].max(q[1]).min(0.) - radius
+    }
+
+    fn bend(edge: f32, p: f32) -> f32 {
+        1. - saturate(1. - edge.powf(p)).powf(1. / p)
+    }
+
+    fn tone(c: [f32; 3], o: &GlassOptics) -> [f32; 3] {
+        let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        c.map(|v| o.range_low + mix(l, v, o.saturation).max(0.) * (o.range_high - o.range_low))
+    }
+
+    fn close(a: f32, b: f32, within: f32) -> bool {
+        (a - b).abs() <= within
+    }
+
+    #[test]
+    fn the_default_style_sets_no_term_and_todays_values_at_every_scale() {
+        for scale in [1., 2., 3.] {
+            assert_eq!(GlassStyle::default().optics(scale), GlassOptics::default());
+        }
+        assert_eq!(GlassOptics::default().with_terms().terms, 0);
+        // The rim's default width stays 1.5 device pixels at 2x, as patch 0001 drew it.
+        assert_eq!(GlassStyle::default().optics(2.).rim_width, GLASS_RIM_WIDTH);
+    }
+
+    #[test]
+    fn each_parameter_sets_only_its_own_term() {
+        let d = GlassStyle::default();
+        let cases = [
+            (
+                GlassStyle {
+                    saturation: 1.4,
+                    ..d
+                },
+                GLASS_TERM_TONE,
+            ),
+            (
+                GlassStyle {
+                    brightness_range: [0.6, 1.],
+                    ..d
+                },
+                GLASS_TERM_TONE,
+            ),
+            (
+                GlassStyle {
+                    blur_radius: Some(Pixels(4.)),
+                    ..d
+                },
+                GLASS_TERM_BLUR,
+            ),
+            (
+                GlassStyle {
+                    rim_blur: 0.45,
+                    ..d
+                },
+                GLASS_TERM_BLUR,
+            ),
+            (
+                GlassStyle {
+                    rim_width: Some(Pixels(1.)),
+                    ..d
+                },
+                GLASS_TERM_RIM,
+            ),
+            (GlassStyle { rim_dark: 0.2, ..d }, GLASS_TERM_RIM),
+            (
+                GlassStyle {
+                    light: [0., -1.],
+                    ..d
+                },
+                GLASS_TERM_RIM,
+            ),
+            (
+                GlassStyle {
+                    corner_smoothing: 1.,
+                    ..d
+                },
+                GLASS_TERM_CORNERS,
+            ),
+            (
+                GlassStyle {
+                    lens_profile: 3.,
+                    ..d
+                },
+                GLASS_TERM_LENS,
+            ),
+        ];
+        for (style, term) in cases {
+            assert_eq!(style.optics(2.).terms, term, "{style:?}");
+        }
+        // A zero radius is a radius (the sharpest level), not "unset".
+        let sharp = GlassStyle {
+            blur_radius: Some(Pixels(0.)),
+            ..d
+        }
+        .optics(1.);
+        assert_eq!((sharp.terms, sharp.blur_radius), (GLASS_TERM_BLUR, 0.));
+    }
+
+    #[test]
+    fn lengths_scale_to_device_pixels() {
+        let style = GlassStyle {
+            blur_radius: Some(Pixels(4.)),
+            rim_width: Some(Pixels(1.)),
+            ..Default::default()
+        };
+        let optics = style.optics(2.);
+        assert_eq!((optics.blur_radius, optics.rim_width), (8., 2.));
+    }
+
+    #[test]
+    fn a_blur_radius_picks_two_levels_and_their_blend() {
+        assert_eq!(GlassOptics::blur_levels(0.), (0, 1, 0.));
+        assert_eq!(GlassOptics::blur_levels(1.), (0, 1, 0.));
+        let (lo, hi, t) = GlassOptics::blur_levels(2f32.sqrt());
+        assert_eq!((lo, hi), (0, 1));
+        assert!(close(t, 0.5, 1e-6));
+        assert_eq!(GlassOptics::blur_levels(2.), (1, 2, 0.));
+        assert_eq!(GlassOptics::blur_levels(4.), (2, 3, 0.));
+        assert_eq!(GlassOptics::blur_levels(8.), (2, 3, 0.5));
+        assert_eq!(GlassOptics::blur_levels(16.), (2, 3, 1.));
+        assert_eq!(GlassOptics::blur_levels(100.), (2, 3, 1.));
+        // At each level's nominal radius the blend lands on that level alone.
+        for (index, radius) in GLASS_LEVEL_RADII.into_iter().enumerate() {
+            let (lo, hi, t) = GlassOptics::blur_levels(radius);
+            let at = if t == 0. { lo } else { hi };
+            assert!(t == 0. || t == 1., "{radius}");
+            assert_eq!(at, index, "{radius}");
+        }
+    }
+
+    #[test]
+    fn the_quarter_circle_profile_is_patch_0001s_and_a_larger_exponent_flattens_it() {
+        for edge in [0., 0.25, 0.5, 0.75, 1.] {
+            let old = 1. - saturate(1. - edge * edge).sqrt();
+            assert!(close(bend(edge, 2.), old, 1e-6), "{edge}");
+        }
+        assert!(close(bend(0.5, 2.), 1. - 0.75f32.sqrt(), 1e-6));
+        assert!(close(bend(0.5, 2.), 0.133_975, 1e-5));
+        // (1 - 0.5^4)^(1/4) = 0.9375^0.25
+        assert!(close(bend(0.5, 4.), 1. - 0.9375f32.powf(0.25), 1e-6));
+        assert!(close(bend(0.5, 4.), 0.016_000, 1e-4));
+        for p in [1., 2., 4., 8.] {
+            assert_eq!(bend(0., p), 0.);
+            assert!(close(bend(1., p), 1., 1e-6));
+        }
+        assert!(
+            bend(0.5, 4.) < bend(0.5, 2.),
+            "a flatter shoulder bends less mid-band"
+        );
+    }
+
+    #[test]
+    fn continuous_corners_are_exact_on_the_sides_and_touch_the_circle_on_the_diagonal() {
+        let half = [100., 50.];
+        let r = 20.;
+        // On a straight side both shapes are the plain distance to the edge.
+        for p in [[0., 45.], [0., 55.], [70., 0.], [-110., 0.]] {
+            let (d, _) = squircle(p, half, r, 1.);
+            assert!(close(d, circle(p, half, r), 1e-4), "{p:?}");
+        }
+        assert_eq!(squircle([0., 45.], half, r, 1.).1, [0., 1.]);
+        assert_eq!(squircle([-110., 0.], half, r, 1.).1, [-1., 0.]);
+        // Extent 1.35 r and exponent 2.83 meet the circle of radius r on the diagonal.
+        let corner = r * (1. - std::f32::consts::FRAC_1_SQRT_2);
+        let p = [half[0] - corner, half[1] - corner];
+        assert!(close(circle(p, half, r), 0., 1e-4));
+        assert!(
+            close(squircle(p, half, r, 1.).0, 0., 0.05),
+            "{}",
+            squircle(p, half, r, 1.).0
+        );
+        let (_, n) = squircle(p, half, r, 1.);
+        assert!(close(n[0], n[1], 1e-5) && close(n[0], std::f32::consts::FRAC_1_SQRT_2, 1e-5));
+        // Where the circle's arc begins, the continuous corner has already turned in.
+        let start = [half[0] - r, half[1] - 0.5];
+        assert!(squircle(start, half, r, 1.).0 > circle(start, half, r));
+    }
+
+    #[test]
+    fn no_smoothing_or_no_room_is_the_circle() {
+        let half = [100., 50.];
+        for p in [[95., 45.], [90., 48.], [99., 30.], [-97., -47.]] {
+            assert!(close(
+                squircle(p, half, 20., 0.).0,
+                circle(p, half, 20.),
+                1e-4
+            ));
+            // A capsule (radius = half the height) has no room to grow.
+            assert!(close(
+                squircle(p, half, 50., 1.).0,
+                circle(p, half, 50.),
+                1e-4
+            ));
+        }
+    }
+
+    #[test]
+    fn tone_maps_black_and_white_to_the_range_and_keeps_greys_grey() {
+        let o = GlassOptics {
+            saturation: 1.45,
+            range_low: 0.62,
+            range_high: 1.,
+            ..Default::default()
+        };
+        assert!(tone([0.; 3], &o).iter().all(|&v| close(v, 0.62, 1e-6)));
+        assert!(tone([1.; 3], &o).iter().all(|&v| close(v, 1., 1e-6)));
+        let grey = tone([0.5; 3], &o);
+        assert!(close(grey[0], grey[1], 1e-6) && close(grey[1], grey[2], 1e-6));
+        assert!(close(grey[0], 0.62 + 0.5 * 0.38, 1e-6));
+        // Saturation widens a colour's spread around its brightness.
+        let c = [0.6, 0.4, 0.4];
+        let s = tone(
+            c,
+            &GlassOptics {
+                saturation: 2.,
+                ..Default::default()
+            },
+        );
+        assert!(s[0] - s[1] > c[0] - c[1]);
+        assert_eq!(tone(c, &GlassOptics::default()), c);
     }
 }

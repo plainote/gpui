@@ -6191,6 +6191,7 @@ impl Window {
             fuse,
             dispersion,
             frost,
+            ..
         } = *style;
 
         self.invalidator.debug_assert_paint();
@@ -6219,6 +6220,7 @@ impl Window {
             // and scale the shape's coverage, so fading reveals the backdrop.
             // Other renderers use the already-scaled tint alpha.
             pad2: [(1. - opacity.clamp(0., 1.)).to_bits(), 0],
+            optics: style.optics(scale_factor),
         });
     }
 

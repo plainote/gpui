@@ -3156,6 +3156,7 @@ mod tests {
             dispersion: 0.,
             frost: 1.,
             pad2: [0; 2],
+            optics: gpui::GlassOptics::default(),
         }
     }
 
@@ -3224,6 +3225,7 @@ mod tests {
         scene.insert_primitive(gpui::Glass {
             tint: red,
             pad2: [0.5_f32.to_bits(), 0],
+            optics: gpui::GlassOptics::default(),
             ..glass
         });
         scene.finish();
@@ -3489,8 +3491,9 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<gpui::Glass>(), 88);
+        assert_eq!(std::mem::size_of::<gpui::Glass>(), 152);
         assert_eq!(std::mem::offset_of!(gpui::Glass, pad2), 80);
+        assert_eq!(std::mem::offset_of!(gpui::Glass, optics), 88);
         assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
