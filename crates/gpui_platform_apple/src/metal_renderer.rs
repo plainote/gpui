@@ -129,7 +129,11 @@ impl InstanceBufferPool {
 }
 
 struct GlassPipelines {
-    draw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// For a frame whose glass sets no term of patch 0014; built for the first such frame.
+    draw: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    /// For a frame in which some glass sets one (`glass_optics_fragment`), built likewise,
+    /// so a frame compiles only the pipeline it draws with.
+    draw_optics: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     downsample: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     upsample: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
@@ -746,18 +750,14 @@ impl MetalRenderer {
         }
     }
 
-    fn prepare_glass_pipelines(&mut self) -> Result<()> {
-        if let Some(library) = &self.glass_library {
+    fn prepare_glass_pipelines(&mut self, optics: bool) -> Result<()> {
+        let Some(library) = &self.glass_library else {
+            return Ok(());
+        };
+        if self.glass_pipelines.is_none() {
             self.glass_pipelines = Some(GlassPipelines {
-                draw: build_pipeline_state(
-                    &self.device,
-                    library,
-                    "glass",
-                    "glass_vertex",
-                    "glass_fragment",
-                    MTLPixelFormat::BGRA8Unorm,
-                    true,
-                )?,
+                draw: None,
+                draw_optics: None,
                 downsample: build_glass_blur_pipeline_state(
                     &self.device,
                     library,
@@ -769,6 +769,27 @@ impl MetalRenderer {
                     "glass_upsample_fragment",
                 )?,
             });
+        }
+        let Some(pipelines) = self.glass_pipelines.as_mut() else {
+            return Ok(());
+        };
+        let (draw, fragment) = if optics {
+            (&mut pipelines.draw_optics, "glass_optics_fragment")
+        } else {
+            (&mut pipelines.draw, "glass_fragment")
+        };
+        if draw.is_none() {
+            *draw = Some(build_pipeline_state(
+                &self.device,
+                library,
+                "glass",
+                "glass_vertex",
+                fragment,
+                MTLPixelFormat::BGRA8Unorm,
+                true,
+            )?);
+        }
+        if pipelines.draw.is_some() && pipelines.draw_optics.is_some() {
             self.glass_library = None;
         }
         Ok(())
@@ -977,8 +998,9 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let glass_optics = scene.glass.iter().any(Glass::uses_optics);
         if instance_bindings.glass.is_some() {
-            self.prepare_glass_pipelines()?;
+            self.prepare_glass_pipelines(glass_optics)?;
         }
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
@@ -1126,7 +1148,7 @@ impl MetalRenderer {
                         )?;
                         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
                     }
-                    let Some((blurred, light)) = self.glass_sample_textures() else {
+                    let Some(levels) = self.glass_sample_textures() else {
                         if preserve_depth {
                             command_encoder.setDepthStoreAction(MTLStoreAction::DontCare);
                         }
@@ -1139,8 +1161,8 @@ impl MetalRenderer {
                         viewport_size,
                         instance_bindings,
                         &command_encoder,
-                        &blurred,
-                        &light,
+                        &levels,
+                        glass_optics,
                     );
                     if opaque_end < scene.quads.len() {
                         let next_opaque_end = glass_quad_limit(scene, range.end, opaque_end);
@@ -1241,16 +1263,13 @@ impl MetalRenderer {
         Ok(())
     }
 
-    fn glass_sample_textures(
-        &mut self,
-    ) -> Option<(
-        Retained<ProtocolObject<dyn MTLTexture>>,
-        Retained<ProtocolObject<dyn MTLTexture>>,
-    )> {
-        if let (Some(blurred), Some(light)) =
-            (self.glass_textures.last(), self.glass_textures.first())
+    /// The full blur, then the first, second and third downsample (patch 0014 samples
+    /// the middle two by a shape's blur radius).
+    fn glass_sample_textures(&mut self) -> Option<[Retained<ProtocolObject<dyn MTLTexture>>; 4]> {
+        if let (Some(blurred), [light, quarter, eighth, ..]) =
+            (self.glass_textures.last(), self.glass_textures.as_slice())
         {
-            return Some((blurred.clone(), light.clone()));
+            return Some([blurred, light, quarter, eighth].map(|level| level.clone()));
         }
         if self.glass_placeholder.is_none() {
             let descriptor = MTLTextureDescriptor::new();
@@ -1266,7 +1285,7 @@ impl MetalRenderer {
             self.glass_placeholder = self.device.newTextureWithDescriptor(&descriptor);
         }
         let placeholder = self.glass_placeholder.as_ref()?;
-        Some((placeholder.clone(), placeholder.clone()))
+        Some([(); 4].map(|()| placeholder.clone()))
     }
 
     fn draw_glass(
@@ -1275,14 +1294,20 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         instance_bindings: &InstanceBindings,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        blurred: &ProtocolObject<dyn MTLTexture>,
-        light: &ProtocolObject<dyn MTLTexture>,
+        levels: &[Retained<ProtocolObject<dyn MTLTexture>>; 4],
+        optics: bool,
     ) {
+        let [blurred, light, quarter, eighth] = levels;
         let pipelines = self
             .glass_pipelines
             .as_ref()
             .expect("glass pipelines prepared");
-        encoder.setRenderPipelineState(&pipelines.draw);
+        let draw = if optics {
+            &pipelines.draw_optics
+        } else {
+            &pipelines.draw
+        };
+        encoder.setRenderPipelineState(draw.as_ref().expect("glass pipeline prepared"));
         let glass = instance_bindings
             .glass
             .as_ref()
@@ -1318,6 +1343,8 @@ impl MetalRenderer {
             );
             encoder.setFragmentTexture_atIndex(Some(blurred), GlassInputIndex::Blurred as usize);
             encoder.setFragmentTexture_atIndex(Some(light), GlassInputIndex::Light as usize);
+            encoder.setFragmentTexture_atIndex(Some(quarter), GlassInputIndex::Quarter as usize);
+            encoder.setFragmentTexture_atIndex(Some(eighth), GlassInputIndex::Eighth as usize);
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -2193,6 +2220,8 @@ enum GlassInputIndex {
     Blurred = 3,
     Range = 4,
     Light = 5,
+    Quarter = 6,
+    Eighth = 7,
 }
 
 #[repr(C)]
@@ -2404,6 +2433,7 @@ mod tests {
             dispersion: 0.,
             frost: 1.,
             pad2: [0; 2],
+            optics: gpui::GlassOptics::default(),
         });
         sampling.finish();
         let opaque = Scene::default();
@@ -2460,6 +2490,7 @@ mod tests {
             dispersion: 0.,
             frost: 1.,
             pad2: [0; 2],
+            optics: gpui::GlassOptics::default(),
         };
         let mut scene = Scene::default();
         scene.insert_primitive(hub);
@@ -2503,6 +2534,7 @@ mod tests {
             dispersion: 0.,
             frost: 1.,
             pad2: [0; 2],
+            optics: gpui::GlassOptics::default(),
         });
         scene.finish();
         renderer.render_scene_to_image(&scene, viewport)?;
@@ -2540,6 +2572,7 @@ mod tests {
             dispersion: 0.,
             frost: 1.,
             pad2: [0; 2],
+            optics: gpui::GlassOptics::default(),
         });
         scene.insert_primitive(gpui::Quad {
             bounds: Bounds {
@@ -2585,6 +2618,7 @@ mod tests {
             dispersion: 0.,
             frost: 1.,
             pad2: [0; 2],
+            optics: gpui::GlassOptics::default(),
         };
         let bar = gpui::Quad {
             bounds: rect(170., 1.),
@@ -2618,6 +2652,241 @@ mod tests {
         let reference = reference?;
         assert!(reference.get_pixel(173, 32)[0] > 0);
         assert_eq!(updated.get_pixel(173, 32), reference.get_pixel(173, 32));
+        Ok(())
+    }
+
+    /// Patch 0014's rendered checks: a 64 by 64 frame, a backdrop quad over it and
+    /// one glass shape with no bend, rim or tint unless the test sets them.
+    #[cfg(target_os = "macos")]
+    fn render_glass_over(backdrop: &[gpui::Quad], glass: Glass) -> Result<RgbaImage> {
+        let mut scene = Scene::default();
+        for quad in backdrop {
+            scene.insert_primitive(*quad);
+        }
+        scene.insert_primitive(glass);
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn optics_test_rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn optics_test_quad(bounds: Bounds<ScaledPixels>, color: gpui::Hsla) -> gpui::Quad {
+        gpui::Quad {
+            bounds,
+            content_mask: ContentMask {
+                bounds: optics_test_rect(0., 0., 64., 64.),
+            },
+            background: color.into(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn optics_test_glass(bounds: Bounds<ScaledPixels>, optics: gpui::GlassOptics) -> Glass {
+        Glass {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: ContentMask {
+                bounds: optics_test_rect(0., 0., 64., 64.),
+            },
+            corner_radius: ScaledPixels(0.),
+            bezel: ScaledPixels(0.),
+            refraction: ScaledPixels(0.),
+            rim: 0.,
+            tint: gpui::transparent_black(),
+            dispersion: 0.,
+            frost: 1.,
+            pad2: [0; 2],
+            optics: optics.with_terms(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_frame_builds_only_the_glass_pipeline_it_draws_with() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let black = [optics_test_quad(all, gpui::black())];
+        let frame = |optics: gpui::GlassOptics| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(black[0]);
+            scene.insert_primitive(optics_test_glass(all, optics));
+            scene.finish();
+            scene
+        };
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let viewport = size(DevicePixels(64), DevicePixels(64));
+        let tone = gpui::GlassOptics {
+            saturation: 1.5,
+            ..Default::default()
+        };
+        // Glass that sets a term compiles only the optics pipeline, so a show's first
+        // frame still builds one glass draw pipeline.
+        renderer.render_scene_to_image(&frame(tone), viewport)?;
+        let pipelines = renderer.glass_pipelines.as_ref().expect("built");
+        assert!(pipelines.draw_optics.is_some() && pipelines.draw.is_none());
+        renderer.render_scene_to_image(&frame(Default::default()), viewport)?;
+        let pipelines = renderer.glass_pipelines.as_ref().expect("built");
+        assert!(pipelines.draw_optics.is_some() && pipelines.draw.is_some());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn glass_tone_maps_the_backdrop_into_its_range_and_lifts_saturation() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let black = [optics_test_quad(all, gpui::black())];
+        let plain = render_glass_over(&black, optics_test_glass(all, Default::default()))?;
+        assert_eq!(plain.get_pixel(32, 32).0, [0, 0, 0, 255]);
+        let ranged = gpui::GlassOptics {
+            range_low: 0.5,
+            range_high: 1.,
+            ..Default::default()
+        };
+        let lifted = render_glass_over(&black, optics_test_glass(all, ranged))?;
+        let [r, g, b, _] = lifted.get_pixel(32, 32).0;
+        assert!(
+            [r, g, b].iter().all(|v| (126..=129).contains(v)),
+            "{r} {g} {b}"
+        );
+
+        let rose = [optics_test_quad(all, gpui::rgb(0x996666).into())];
+        let as_is = render_glass_over(&rose, optics_test_glass(all, Default::default()))?;
+        let vivid = gpui::GlassOptics {
+            saturation: 2.,
+            ..Default::default()
+        };
+        let saturated = render_glass_over(&rose, optics_test_glass(all, vivid))?;
+        let spread = |p: [u8; 4]| p[0] as i32 - p[1] as i32;
+        assert!(
+            spread(saturated.get_pixel(32, 32).0) > spread(as_is.get_pixel(32, 32).0) + 20,
+            "{:?} {:?}",
+            saturated.get_pixel(32, 32),
+            as_is.get_pixel(32, 32)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn glass_blur_radius_samples_sharper_levels_for_smaller_radii() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let bar = [
+            optics_test_quad(all, gpui::black()),
+            optics_test_quad(optics_test_rect(31., 0., 2., 64.), gpui::white()),
+        ];
+        let peak = |radius: f32| -> Result<u8> {
+            let optics = gpui::GlassOptics {
+                blur_radius: radius,
+                ..Default::default()
+            };
+            Ok(render_glass_over(&bar, optics_test_glass(all, optics))?.get_pixel(32, 32)[0])
+        };
+        let [sharp, quarter, eighth, full] = [0., 2., 4., 16.].map(peak);
+        let (sharp, quarter, eighth, full) = (sharp?, quarter?, eighth?, full?);
+        assert!(
+            sharp > quarter && quarter > eighth && eighth > full,
+            "{sharp} {quarter} {eighth} {full}"
+        );
+        // Frost 1 (the default path) samples the full blur, as a radius of 16 does.
+        let frosted = render_glass_over(&bar, optics_test_glass(all, Default::default()))?
+            .get_pixel(32, 32)[0];
+        assert_eq!(frosted, full);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn glass_continuous_corners_cut_a_little_more_of_each_corner_and_keep_the_sides() -> Result<()>
+    {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let black = [optics_test_quad(all, gpui::black())];
+        let shape = |smoothing: f32| -> Result<RgbaImage> {
+            let optics = gpui::GlassOptics {
+                corner_smoothing: smoothing,
+                ..Default::default()
+            };
+            let mut glass = optics_test_glass(optics_test_rect(8., 8., 48., 48.), optics);
+            glass.corner_radius = ScaledPixels(16.);
+            // An opaque white tint shows the shape's coverage alone.
+            glass.tint = gpui::white();
+            render_glass_over(&black, glass)
+        };
+        let round = shape(0.)?;
+        let continuous = shape(1.)?;
+        let corner_sum = |image: &RgbaImage| -> u32 {
+            (8..32)
+                .flat_map(|y| (8..32).map(move |x| (x, y)))
+                .map(|(x, y)| image.get_pixel(x, y)[0] as u32)
+                .sum()
+        };
+        // A quarter superellipse of extent 1.35 r and exponent 2.83 leaves 0.236 r^2
+        // of its corner square out, a circle 0.215 r^2: about 5.5 more pixels at r = 16.
+        let cut = (corner_sum(&round) as f32 - corner_sum(&continuous) as f32) / 255.;
+        assert!((2.5..=9.).contains(&cut), "{cut}");
+        for (x, y) in [(32, 8), (8, 32), (32, 32), (55, 32)] {
+            assert_eq!(
+                round.get_pixel(x, y),
+                continuous.get_pixel(x, y),
+                "({x}, {y})"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn glass_rim_has_its_width_and_a_dark_line_inside_it() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let black = [optics_test_quad(all, gpui::black())];
+        let rimmed = |optics: gpui::GlassOptics, tint: gpui::Hsla| -> Result<RgbaImage> {
+            let mut glass = optics_test_glass(optics_test_rect(8., 8., 48., 48.), optics);
+            glass.rim = 1.;
+            glass.tint = tint;
+            render_glass_over(&black, glass)
+        };
+        let even = gpui::GlassOptics {
+            rim_width: 3.,
+            rim_base: 1.,
+            rim_key: 0.,
+            rim_fill: 0.,
+            rim_glow: 0.,
+            ..Default::default()
+        };
+        let wide = rimmed(even, gpui::black())?;
+        // Depth 0.5: 1 - 0.5 / 3 of full; depth 2.5: 1 - 2.5 / 3; past the width, none.
+        let at = |y| wide.get_pixel(32, y)[0] as i32;
+        assert!((at(8) - 212).abs() <= 2, "{}", at(8));
+        assert!((at(10) - 42).abs() <= 2, "{}", at(10));
+        assert_eq!(at(12), 0);
+        // Patch 0001's hairline is gone by depth 1.5.
+        let hairline = rimmed(Default::default(), gpui::black())?;
+        assert_eq!(hairline.get_pixel(32, 10)[0], 0);
+
+        let dark = gpui::GlassOptics {
+            rim_width: 2.,
+            rim_base: 0.,
+            rim_key: 0.,
+            rim_fill: 0.,
+            rim_glow: 0.,
+            rim_dark: 0.5,
+            ..Default::default()
+        };
+        let lined = rimmed(dark, gpui::white())?;
+        // The line peaks 1.25 widths in (depth 2.5, the pixel at y = 10) at half strength.
+        assert!((lined.get_pixel(32, 10)[0] as i32 - 128).abs() <= 2);
+        assert_eq!(lined.get_pixel(32, 8)[0], 255);
+        assert_eq!(lined.get_pixel(32, 32)[0], 255);
         Ok(())
     }
 
