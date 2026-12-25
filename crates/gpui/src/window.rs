@@ -3619,6 +3619,20 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// A key press's frame is drawn at once, unless its commit is predicted to land less than
+    /// `margin` before the next vsync: then the compositor would show it a refresh late
+    /// anyway, and the next display-link tick draws it. Zero, the default, always draws at
+    /// once. A margin longer than the compositor needs delays frames that would have made
+    /// it. macOS 14 and later; no effect elsewhere.
+    pub fn set_input_draw_margin(&self, margin: Duration) {
+        self.platform_window.set_input_draw_margin(margin);
+    }
+
+    /// How the last key press's frame was timed; none where frames aren't drawn on input.
+    pub fn last_input_draw(&self) -> Option<crate::InputDrawTiming> {
+        self.platform_window.last_input_draw()
+    }
+
     /// Set the content size the window takes with its next frame, keeping its top-left
     /// corner. Call it in the update or next-frame callback that changes what needs it: on
     /// macOS the window's new frame and the frame drawn at it reach the screen together;

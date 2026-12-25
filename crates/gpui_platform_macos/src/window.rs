@@ -891,6 +891,7 @@ impl MacWindowState {
             self.stop_display_link();
             return;
         }
+        self.follow_display();
         match &mut self.frame_source {
             FrameSource::View(frames) => frames.resume(),
             FrameSource::DisplayLink(frame_source) => {
@@ -908,6 +909,15 @@ impl MacWindowState {
                     .start(display_id)
                     .log_err();
             }
+        }
+    }
+
+    /// Tells the view's link whether the window's display has one fixed refresh rate.
+    fn follow_display(&self) {
+        if let FrameSource::View(frames) = &self.frame_source {
+            frames.set_display(self.native_window().screen().is_some_and(|screen| {
+                screen.minimumRefreshInterval() == screen.maximumRefreshInterval()
+            }));
         }
     }
 
@@ -1596,6 +1606,19 @@ impl PlatformWindow for MacWindow {
 
     fn resize_with_next_frame(&mut self, size: Size<Pixels>) {
         self.0.lock().next_frame_size = Some(size);
+    }
+
+    fn set_input_draw_margin(&self, margin: Duration) {
+        if let FrameSource::View(frames) = &self.0.lock().frame_source {
+            frames.set_input_margin(margin);
+        }
+    }
+
+    fn last_input_draw(&self) -> Option<gpui::InputDrawTiming> {
+        match &self.0.lock().frame_source {
+            FrameSource::View(frames) => frames.last_input_draw(),
+            FrameSource::DisplayLink(_) => None,
+        }
     }
 
     fn next_frame_resize(&self) -> Option<Box<dyn FnOnce() -> bool>> {
@@ -3574,6 +3597,7 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
     if matches!(lock.frame_source, FrameSource::DisplayLink(_)) {
         lock.start_display_link();
     }
+    lock.follow_display();
     drop(lock);
     update_window_scale_factor(&window_state);
     report_display_change(&window_state);
@@ -3842,34 +3866,36 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
 
 /// Draws immediately after a key press instead of waiting up to a full refresh
 /// for the next `CADisplayLink` tick, as long as GPUI has not already presented
-/// since the previous tick.
+/// since the previous tick and the frame wouldn't just miss the refresh
+/// (`Window::set_input_draw_margin`).
 fn draw_after_input(this: &AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
     };
-    if !view_link.has_pending_wake() || !view_link.can_draw_early() {
+    if !view_link.has_pending_wake() || lock.request_frame_callback.is_none() {
         return;
     }
     let view_link = view_link.clone();
-    let Some(callback) = lock.request_frame_callback.take() else {
-        return;
-    };
     drop(lock);
-    view_link.clear_pending_wake();
-    run_frame(
-        &window_state,
-        callback,
-        false,
-        RequestFrameOptions {
-            signal_at,
-            signal_source: FrameRequestSource::LocalSchedule,
-            ..Default::default()
-        },
-    );
-    native_views::check_pointer_after_frame(&window_state);
+    view_link.draw_for_input(|| {
+        let Some(callback) = window_state.lock().request_frame_callback.take() else {
+            return;
+        };
+        run_frame(
+            &window_state,
+            callback,
+            false,
+            RequestFrameOptions {
+                signal_at,
+                signal_source: FrameRequestSource::LocalSchedule,
+                ..Default::default()
+            },
+        );
+        native_views::check_pointer_after_frame(&window_state);
+    });
 }
 
 /// All frame sources take the callback out of the window before entering GPUI.

@@ -1286,6 +1286,27 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// When the frame for a key press is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputDraw {
+    /// At once.
+    Now,
+    /// At the next display-link tick: at once, it would just have missed the refresh.
+    AtTick,
+    /// At the next display-link tick: a frame was already presented since the last one.
+    AlreadyPresented,
+}
+
+/// How the last key press's frame was timed, for a latency trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputDrawTiming {
+    /// When it is drawn.
+    pub draw: InputDraw,
+    /// How long before the next vsync a frame drawn at once was predicted to be committed;
+    /// none if that vsync couldn't be told or the commit falls after it.
+    pub before_vsync: Option<Duration>,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1317,6 +1338,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// new size and that frame reach the screen together; a platform that can't, resizes now.
     fn resize_with_next_frame(&mut self, size: Size<Pixels>) {
         self.resize(size);
+    }
+    /// See [`Window::set_input_draw_margin`]; for a platform that draws on input.
+    fn set_input_draw_margin(&self, _margin: Duration) {}
+    /// See [`Window::last_input_draw`].
+    fn last_input_draw(&self) -> Option<InputDrawTiming> {
+        None
     }
     /// The pending `resize_with_next_frame`, which GPUI runs right before that frame draws,
     /// after its next-frame callbacks and outside any update. It returns whether the size changed.
