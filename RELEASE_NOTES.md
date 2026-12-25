@@ -48,6 +48,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Add `Window::paint_glass` for a refracted backdrop on macOS Metal, wgpu and Direct3D 11, with a flat tint on iOS.
 - gpui: Build synthetic accessibility subtrees and inspect accessibility updates in window tests.
 
+- gpui: Add `Window::set_input_draw_margin`, which leaves a key press's frame to the next display-link tick when its commit would just miss the refresh, and `Window::last_input_draw`, which says how it was timed. macOS 14 and later; the default margin of zero draws as before.
 - gpui: Add `Window::resize_with_next_frame` to present a programmatic resize and its new frame together on macOS. A current-size request preserves a pending resize.
 
 ### Changed

@@ -6,11 +6,55 @@ use core_graphics::display::{
     CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetActiveDisplayList,
 };
 use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, point, px, refresh_interval_from_hz, size};
-use objc2::{msg_send, rc::Retained, sel};
+use objc2::{MainThreadMarker, msg_send, rc::Retained, sel};
 use objc2_app_kit::NSScreen;
-use objc2_foundation::{NSObjectProtocol, ns_string};
-use std::time::Duration;
+use objc2_foundation::{NSObjectProtocol, NSRect, ns_string};
+use std::{cell::RefCell, time::Duration};
 use uuid::Uuid;
+
+thread_local! {
+    /// Each screen's frame, and whether it refreshes at one fixed rate, as last read. The
+    /// main thread's.
+    static REFRESH_RATES: RefCell<Vec<(NSRect, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reads and keeps whether each display has a fixed refresh rate: at launch, and when a
+/// display is connected, moved or changes mode. Nothing on the way to a frame asks for it.
+pub(crate) fn read_refresh_rates(main_thread: MainThreadMarker) {
+    let rates = NSScreen::screens(main_thread)
+        .iter()
+        .map(|screen| {
+            let fixed = screen.respondsToSelector(sel!(minimumRefreshInterval))
+                && screen.minimumRefreshInterval() == screen.maximumRefreshInterval();
+            (screen.frame(), fixed)
+        })
+        .collect();
+    REFRESH_RATES.set(rates);
+}
+
+/// Whether the display `window` is on refreshes at one fixed rate, from what was last read.
+pub(crate) fn has_fixed_rate(window: NSRect) -> bool {
+    REFRESH_RATES.with_borrow(|rates| fixed_rate_at(window, rates))
+}
+
+/// The screen that shows most of `window` decides, as `NSWindow.screen` does; false when it
+/// is on none.
+fn fixed_rate_at(window: NSRect, rates: &[(NSRect, bool)]) -> bool {
+    let shared = |screen: &NSRect| {
+        let side = |at: f64, length: f64, screen_at: f64, screen_length: f64| {
+            ((at + length).min(screen_at + screen_length) - at.max(screen_at)).max(0.)
+        };
+        let (at, screen_at) = (window.origin, screen.origin);
+        side(at.x, window.size.width, screen_at.x, screen.size.width)
+            * side(at.y, window.size.height, screen_at.y, screen.size.height)
+    };
+    rates
+        .iter()
+        .map(|(screen, fixed)| (shared(screen), *fixed))
+        .filter(|(area, _)| *area > 0.)
+        .max_by(|(a, _), (b, _)| a.total_cmp(b))
+        .is_some_and(|(_, fixed)| fixed)
+}
 
 #[derive(Debug)]
 pub(crate) struct MacDisplay(pub(crate) CGDirectDisplayID);
@@ -178,5 +222,30 @@ impl MacDisplay {
                     screen_id == self.0
                 })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::{NSPoint, NSSize};
+
+    #[test]
+    fn a_window_takes_the_rate_of_the_display_that_shows_most_of_it() {
+        let rect =
+            |x, y, width, height| NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+        let rates = [
+            (rect(0., 0., 1512., 982.), false),
+            (rect(1512., -200., 1920., 1080.), true),
+        ];
+        assert!(!fixed_rate_at(rect(400., 500., 680., 480.), &rates));
+        assert!(fixed_rate_at(rect(2000., -100., 680., 480.), &rates));
+        // Across both: 112 points of it on the first, the rest on the second.
+        assert!(fixed_rate_at(rect(1400., 100., 680., 480.), &rates));
+        assert!(
+            !fixed_rate_at(rect(5000., 0., 680., 480.), &rates),
+            "on none"
+        );
+        assert!(!fixed_rate_at(rect(0., 0., 680., 480.), &[]), "none read");
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    TISGetInputSourceProperty, WindowFrameSource, display, events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
 };
@@ -1596,6 +1596,19 @@ impl PlatformWindow for MacWindow {
 
     fn resize_with_next_frame(&mut self, size: Size<Pixels>) {
         self.0.lock().next_frame_size = Some(size);
+    }
+
+    fn set_input_draw_margin(&self, margin: Duration) {
+        if let FrameSource::View(frames) = &self.0.lock().frame_source {
+            frames.set_input_margin(margin);
+        }
+    }
+
+    fn last_input_draw(&self) -> Option<gpui::InputDrawTiming> {
+        match &self.0.lock().frame_source {
+            FrameSource::View(frames) => frames.last_input_draw(),
+            FrameSource::DisplayLink(_) => None,
+        }
     }
 
     fn next_frame_resize(&self) -> Option<Box<dyn FnOnce() -> bool>> {
@@ -3546,7 +3559,11 @@ fn update_window_drawable_size(window_state: &Rc<Mutex<MacWindowState>>, update_
             state.resize_callback.take(),
         )
     };
-    let content_size = || window.contentView().map_or_default(|view| view.frame().size);
+    let content_size = || {
+        window
+            .contentView()
+            .map_or_default(|view| view.frame().size)
+    };
     let to_pixels = |size: NSSize| gpui::size(px(size.width as f32), px(size.height as f32));
     let scale_factor = || get_scale_factor(Retained::as_ptr(&window).cast_mut().cast());
 
@@ -3554,7 +3571,11 @@ fn update_window_drawable_size(window_state: &Rc<Mutex<MacWindowState>>, update_
         if update_scale {
             layer.setContentsScale(f64::from(scale_factor()));
         }
-        let extent = if update_scale { content_size() } else { view.frame().size };
+        let extent = if update_scale {
+            content_size()
+        } else {
+            view.frame().size
+        };
         let drawable_size = to_pixels(extent).to_device_pixels(scale_factor());
         layer.setDrawableSize(NSSize::new(
             f64::from(drawable_size.width.0),
@@ -3573,6 +3594,9 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
     let mut lock = window_state.as_ref().lock();
     if matches!(lock.frame_source, FrameSource::DisplayLink(_)) {
         lock.start_display_link();
+    }
+    if let FrameSource::View(frames) = &lock.frame_source {
+        frames.forget_vsync();
     }
     drop(lock);
     update_window_scale_factor(&window_state);
@@ -3842,34 +3866,37 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
 
 /// Draws immediately after a key press instead of waiting up to a full refresh
 /// for the next `CADisplayLink` tick, as long as GPUI has not already presented
-/// since the previous tick.
+/// since the previous tick and the frame wouldn't just miss the refresh
+/// (`Window::set_input_draw_margin`).
 fn draw_after_input(this: &AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
     };
-    if !view_link.has_pending_wake() || !view_link.can_draw_early() {
+    if !view_link.has_pending_wake() || lock.request_frame_callback.is_none() {
         return;
     }
     let view_link = view_link.clone();
-    let Some(callback) = lock.request_frame_callback.take() else {
-        return;
-    };
+    let fixed_rate = display::has_fixed_rate(lock.native_window().frame());
     drop(lock);
-    view_link.clear_pending_wake();
-    run_frame(
-        &window_state,
-        callback,
-        false,
-        RequestFrameOptions {
-            signal_at,
-            signal_source: FrameRequestSource::LocalSchedule,
-            ..Default::default()
-        },
-    );
-    native_views::check_pointer_after_frame(&window_state);
+    view_link.draw_for_input(fixed_rate, || {
+        let Some(callback) = window_state.lock().request_frame_callback.take() else {
+            return;
+        };
+        run_frame(
+            &window_state,
+            callback,
+            false,
+            RequestFrameOptions {
+                signal_at,
+                signal_source: FrameRequestSource::LocalSchedule,
+                ..Default::default()
+            },
+        );
+        native_views::check_pointer_after_frame(&window_state);
+    });
 }
 
 /// All frame sources take the callback out of the window before entering GPUI.
@@ -4610,6 +4637,39 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A display's rates are read when it changes, so ordering a window in, starting its
+    /// link and drawing for a key ask the window server nothing. A show can't run in a test
+    /// without a window server, so this holds where the reads are.
+    #[test]
+    fn a_show_and_a_key_make_no_display_query() {
+        let count = |source: &str, what: &str| source.matches(what).count();
+        let window = include_str!("window.rs").split("#[cfg(test)]").next();
+        let window = window.expect("the code before the tests");
+        assert_eq!(count(window, "RefreshInterval()"), 0);
+        assert_eq!(count(window, "read_refresh_rates"), 0);
+        let platform = include_str!("platform.rs");
+        assert_eq!(count(platform, "RefreshInterval()"), 0);
+        assert_eq!(count(platform, "read_refresh_rates("), 2);
+        for reader in [
+            "fn did_finish_launching(",
+            "fn on_screen_parameters_change(this",
+        ] {
+            let body = platform.split(reader).nth(1).expect(reader);
+            let body = body.split("\n}\n").next().expect("its end");
+            assert_eq!(count(body, "read_refresh_rates("), 1, "{reader}");
+        }
+        // The one start of a link on macOS 14 and later only resumes it.
+        let start = window
+            .split("fn start_display_link(")
+            .nth(1)
+            .expect("start");
+        let view = start
+            .split("FrameSource::DisplayLink")
+            .next()
+            .expect("view arm");
+        assert_eq!(count(view, "screen"), 0, "{view}");
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {
