@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges,
-    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
-    TimedTransformation, bounds_tree::BoundsTree,
+    EntityId, HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels,
+    Size, TimedTransformation, UpperLayer, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -67,6 +67,29 @@ pub struct Scene {
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     pub glass: Vec<Glass>,
+    upper: Option<UpperContent>,
+    /// Subtracted from every primitive, for the scene of an upper layer's own target.
+    origin: Point<ScaledPixels>,
+}
+
+/// What a frame puts in the window's upper layer. For one window with two layers of glass,
+/// only: see `window/upper_layer.rs`.
+#[doc(hidden)]
+pub enum UpperContent {
+    Painted(Box<PaintedUpper>),
+    /// The layer keeps what it shows of this owner's.
+    Held(EntityId),
+}
+
+#[doc(hidden)]
+pub struct PaintedUpper {
+    pub layer: UpperLayer,
+    /// The layer's own target, in the window.
+    pub bounds: Bounds<DevicePixels>,
+    /// What is drawn there, in the target's own coordinates: shaders place shapes by a
+    /// pixel's position in its target.
+    pub scene: Scene,
+    open: bool,
 }
 
 #[expect(missing_docs)]
@@ -89,6 +112,60 @@ impl Scene {
         self.native_views.clear();
         self.animations.clear();
         self.glass.clear();
+        self.upper = None;
+    }
+
+    #[doc(hidden)]
+    pub fn upper(&self) -> Option<&UpperContent> {
+        self.upper.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn painted_upper(&self) -> Option<&PaintedUpper> {
+        match &self.upper {
+            Some(UpperContent::Painted(painted)) if !painted.bounds.is_empty() => Some(painted),
+            _ => None,
+        }
+    }
+
+    fn open_upper(&mut self) -> Option<&mut Scene> {
+        match &mut self.upper {
+            Some(UpperContent::Painted(painted)) if painted.open => Some(&mut painted.scene),
+            _ => None,
+        }
+    }
+
+    /// Until [`Self::end_upper`], what is inserted goes to the upper layer's scene. The mark
+    /// is a paint operation, so a view that is reused replays it.
+    #[doc(hidden)]
+    pub fn start_upper(&mut self, layer: UpperLayer, scale_factor: f32) {
+        debug_assert!(self.upper.is_none(), "one upper layer a frame");
+        let bounds = crate::window::device_bounds(layer.bounds, scale_factor);
+        self.paint_operations
+            .push(PaintOperation::StartUpper(layer.clone(), scale_factor));
+        self.upper = Some(UpperContent::Painted(Box::new(PaintedUpper {
+            layer,
+            bounds,
+            scene: Scene {
+                origin: bounds.origin.map(|at| ScaledPixels(at.0 as f32)),
+                ..Scene::default()
+            },
+            open: true,
+        })));
+    }
+
+    #[doc(hidden)]
+    pub fn end_upper(&mut self) {
+        if let Some(UpperContent::Painted(painted)) = &mut self.upper {
+            painted.open = false;
+        }
+        self.paint_operations.push(PaintOperation::EndUpper);
+    }
+
+    pub(crate) fn hold_upper(&mut self, owner: EntityId) {
+        debug_assert!(self.upper.is_none(), "one upper layer a frame");
+        self.upper = Some(UpperContent::Held(owner));
+        self.paint_operations.push(PaintOperation::HoldUpper(owner));
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -100,6 +177,7 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        debug_assert!(self.open_upper().is_none(), "no animation above the glass");
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
@@ -138,6 +216,11 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if let Some(upper) = self.open_upper() {
+            upper.push_layer();
+            self.paint_operations.push(PaintOperation::StartLayer);
+            return;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -150,6 +233,11 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if let Some(upper) = self.open_upper() {
+            upper.pop_layer();
+            self.paint_operations.push(PaintOperation::EndLayer);
+            return;
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             while let Some(layer) = self.layers.pop_front() {
@@ -236,6 +324,26 @@ impl Scene {
         if clipped_bounds.is_empty() {
             return false;
         }
+        if let Some(upper) = self.open_upper() {
+            // Only what the one caller draws. Any other kind would need its own place
+            // counted from the layer's corner, or the window's content behind it.
+            let fits = primitive.fits_upper();
+            debug_assert!(fits, "not a primitive the upper layer can place");
+            if !fits {
+                return false;
+            }
+            upper.try_insert_primitive(primitive.clone());
+            self.paint_operations
+                .push(PaintOperation::Primitive(primitive));
+            return true;
+        }
+        debug_assert!(
+            !self.painted_upper().is_some_and(|upper| {
+                let above = upper.bounds.map(|value| ScaledPixels(value.0 as f32));
+                above.intersects(&clipped_bounds)
+            }),
+            "painted over the upper layer's bounds after it, so under it: {clipped_bounds:?}"
+        );
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last()
@@ -281,7 +389,10 @@ impl Scene {
         self.draw_order_offset + self.primitive_bounds.insert(bounds, kind, max_shared_kind)
     }
 
-    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+    fn push_primitive(&mut self, mut primitive: Primitive, order: DrawOrder) {
+        if self.origin != Point::default() {
+            primitive.move_within(self.origin);
+        }
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
@@ -329,6 +440,11 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartUpper(layer, scale_factor) => {
+                    self.start_upper(layer.clone(), *scale_factor)
+                }
+                PaintOperation::EndUpper => self.end_upper(),
+                PaintOperation::HoldUpper(owner) => self.hold_upper(*owner),
             }
         }
     }
@@ -354,6 +470,10 @@ impl Scene {
             .sort_by_key(|native_view| native_view.order);
         self.glass.sort_by_key(|glass| glass.order);
         self.keep_first_painted_native_views();
+        if let Some(UpperContent::Painted(painted)) = &mut self.upper {
+            debug_assert!(!painted.open, "unbalanced upper layer");
+            painted.scene.finish();
+        }
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -575,6 +695,9 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer,
     EndLayer,
+    StartUpper(UpperLayer, f32),
+    EndUpper,
+    HoldUpper(EntityId),
 }
 
 #[derive(Clone)]
@@ -622,6 +745,35 @@ impl Primitive {
             Primitive::NativeView(native_view) => &native_view.bounds,
             Primitive::Glass(glass) => &glass.bounds,
         }
+    }
+
+    fn fits_upper(&self) -> bool {
+        let other = matches!(
+            self,
+            Primitive::Path(_)
+                | Primitive::Surface(_)
+                | Primitive::NativeView(_)
+                | Primitive::Glass(_)
+        );
+        !other && self.transformation() == TransformationMatrix::unit()
+    }
+
+    /// Its place in a target that starts at `origin`, for what [`Self::fits_upper`] lets in.
+    fn move_within(&mut self, origin: Point<ScaledPixels>) {
+        let (bounds, mask) = match self {
+            Primitive::Shadow(shadow) => {
+                shadow.shape_bounds.origin -= origin;
+                (&mut shadow.bounds, &mut shadow.content_mask)
+            }
+            Primitive::Quad(quad) => (&mut quad.bounds, &mut quad.content_mask),
+            Primitive::Underline(underline) => (&mut underline.bounds, &mut underline.content_mask),
+            Primitive::MonochromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Primitive::SubpixelSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Primitive::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            _ => return,
+        };
+        bounds.origin -= origin;
+        mask.bounds.origin -= origin;
     }
 
     fn transformation(&self) -> TransformationMatrix {

@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, Glass, PaintSurface, PaintedPath,
-    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    PaintedUpper, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -242,6 +242,18 @@ impl FramesFinished {
     }
 }
 
+/// The layer of a window's content above a system view, and what is cached for its size.
+///
+/// For one window with two layers of glass, only: see gpui's `window/upper_layer.rs`.
+#[derive(Default)]
+struct UpperTarget {
+    layer: Option<Retained<CAMetalLayer>>,
+    /// Swapped with the renderer's own while this target is drawn, so that two targets of
+    /// two sizes don't remake them twice a frame.
+    depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    memoryless_depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
@@ -277,6 +289,7 @@ pub struct MetalRenderer {
     glass_placeholder: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     default_framebuffer_only: bool,
     glass_drawable_readable: bool,
+    upper: UpperTarget,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -558,6 +571,7 @@ impl MetalRenderer {
             glass_placeholder: None,
             default_framebuffer_only,
             glass_drawable_readable: false,
+            upper: UpperTarget::default(),
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -593,12 +607,80 @@ impl MetalRenderer {
             self.async_presents.state.lock().transactional = true;
         }
         self.presents_with_transaction = enabled;
-        if let Some(layer) = &self.layer {
+        for layer in self.layer.iter().chain(&self.upper.layer) {
             layer.setPresentsWithTransaction(enabled);
         }
         if !enabled {
             self.present_again |= self.async_presents.state.lock().end_transactional();
         }
+    }
+
+    /// The next frame presents, whether or not something changed.
+    pub fn ask_present_again(&mut self) {
+        self.present_again = true;
+    }
+
+    /// A new, empty upper layer for the window to show, in place of the last one, whose
+    /// drawables go with it. It has none of its own before a frame is drawn in it. `None`
+    /// for a headless renderer.
+    ///
+    /// For one window with two layers of glass, only: see gpui's `window/upper_layer.rs`.
+    pub fn renew_upper_layer(&mut self) -> Option<Retained<CAMetalLayer>> {
+        let below = self.layer.as_ref()?;
+        let layer = CAMetalLayer::new();
+        Self::configure_layer(&layer, &self.device, true, false);
+        layer.setColorspace(below.colorspace().as_deref());
+        // The window places it, with a frame drawn for the place.
+        layer.setNeedsDisplayOnBoundsChange(false);
+        #[cfg(target_os = "macos")]
+        layer.setAutoresizingMask(objc2_quartz_core::CAAutoresizingMask::LayerNotSizable);
+        layer.setPresentsWithTransaction(self.presents_with_transaction);
+        // They stay while it is hidden, so no more than two. A frame that finds neither
+        // free within a second is skipped, not waited for.
+        layer.setMaximumDrawableCount(2);
+        layer.setAllowsNextDrawableTimeout(true);
+        self.upper = UpperTarget {
+            layer: Some(layer.clone()),
+            ..UpperTarget::default()
+        };
+        Some(layer)
+    }
+
+    pub fn remove_upper_layer(&mut self) {
+        self.upper = UpperTarget::default();
+    }
+
+    /// Draw with the upper target's own depth textures, over nothing.
+    fn in_upper_target<R>(&mut self, draw: impl FnOnce(&mut Self) -> R) -> R {
+        fn swap(renderer: &mut MetalRenderer) {
+            let upper = &mut renderer.upper;
+            mem::swap(&mut renderer.depth_texture, &mut upper.depth_texture);
+            mem::swap(
+                &mut renderer.memoryless_depth_texture,
+                &mut upper.memoryless_depth_texture,
+            );
+        }
+        swap(self);
+        let opaque = mem::replace(&mut self.opaque, false);
+        let result = draw(self);
+        self.opaque = opaque;
+        swap(self);
+        result
+    }
+
+    /// The upper layer's next drawable, at the size of what `upper` draws.
+    fn next_upper_drawable(
+        upper: &PaintedUpper,
+        layer: &CAMetalLayer,
+    ) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+        let size = CGSize::new(
+            upper.bounds.size.width.0.into(),
+            upper.bounds.size.height.0.into(),
+        );
+        if layer.drawableSize() != size {
+            layer.setDrawableSize(size);
+        }
+        layer.nextDrawable()
     }
 
     pub fn needs_present_again(&self) -> bool {
@@ -653,18 +735,28 @@ impl MetalRenderer {
         self.draw_with_resize_extent(scene, None);
     }
 
+    fn present(
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        upper: Option<&ProtocolObject<dyn CAMetalDrawable>>,
+    ) {
+        drawable.present();
+        if let Some(upper) = upper {
+            upper.present();
+        }
+    }
+
     pub fn draw_with_resize_extent(
         &mut self,
         scene: &Scene,
         resize_extent: Option<Size<DevicePixels>>,
-    ) {
+    ) -> bool {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return;
+                return false;
             }
         };
         // Native views sit beneath the layer, so it can only be opaque, and
@@ -680,7 +772,18 @@ impl MetalRenderer {
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
             );
-            return;
+            return false;
+        };
+        // Both or neither: a missing one leaves what is on the screen as it is.
+        let upper = match (scene.painted_upper(), self.upper.layer.clone()) {
+            (Some(upper), Some(layer)) => {
+                let Some(drawable) = Self::next_upper_drawable(upper, &layer) else {
+                    log::error!("failed to retrieve the upper layer's next drawable");
+                    return false;
+                };
+                Some((upper, drawable))
+            }
+            _ => None,
         };
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
@@ -702,13 +805,24 @@ impl MetalRenderer {
             }
         }
 
-        let command_buffer = match self.render_frame(scene, &texture, viewport_size) {
+        let upper_target = upper
+            .as_ref()
+            .map(|(upper, drawable)| (*upper, drawable.texture()));
+        let command_buffer = match self.render_frame_and_upper(
+            scene,
+            &texture,
+            viewport_size,
+            upper_target
+                .as_ref()
+                .map(|(upper, texture)| (*upper, &**texture)),
+        ) {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return;
+                return false;
             }
         };
+        let upper = upper.map(|(_, drawable)| drawable);
 
         self.present_again = false;
         if self.presents_with_transaction {
@@ -721,7 +835,7 @@ impl MetalRenderer {
             if !self.completes_before_present || !self.frames_finished().wait() {
                 command_buffer.waitUntilScheduled();
             }
-            drawable.present();
+            Self::present(&drawable, upper.as_deref());
             self.async_presents.state.lock().epoch += 1;
         } else {
             let presents = self.async_presents.clone();
@@ -729,7 +843,7 @@ impl MetalRenderer {
             let present = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let mut state = presents.state.lock();
                 if state.due(epoch) {
-                    drawable.present();
+                    Self::present(&drawable, upper.as_deref());
                 }
             });
             // SAFETY: Metal copies the block. The retained drawable is used only for
@@ -738,6 +852,7 @@ impl MetalRenderer {
             self.count(&command_buffer);
             command_buffer.commit();
         }
+        true
     }
 
     fn configure_glass_drawable(&mut self, scene: &Scene, layer: &CAMetalLayer) {
@@ -801,6 +916,21 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        self.render_frame_and_upper(scene, texture, viewport_size, None)
+    }
+
+    /// One command buffer for the window's target and, if there is one, its upper layer's.
+    fn render_frame_and_upper(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        upper: Option<(&PaintedUpper, &ProtocolObject<dyn MTLTexture>)>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let command_buffer = self
+            .command_queue
+            .commandBuffer()
+            .context("creating command buffer")?;
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -819,13 +949,28 @@ impl MetalRenderer {
             )
         })?;
         let mut surface_textures = Vec::new();
-        let command_buffer = self.draw_primitives_to_texture(
+        self.draw_primitives_to_texture(
             scene,
             &instance_bindings,
             texture,
             viewport_size,
             &mut surface_textures,
+            &command_buffer,
         )?;
+        if let Some((upper, texture)) = upper {
+            let instance_bindings =
+                write_instances(&upper.scene, &mut writer).context("writing the upper layer")?;
+            self.in_upper_target(|this| {
+                this.draw_primitives_to_texture(
+                    &upper.scene,
+                    &instance_bindings,
+                    texture,
+                    upper.bounds.size,
+                    &mut surface_textures,
+                    &command_buffer,
+                )
+            })?;
+        }
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
@@ -894,6 +1039,22 @@ impl MetalRenderer {
     /// back, without presenting anything.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+        let mut image = self.render_target_offscreen(scene, size)?;
+        if let Some(upper) = scene.painted_upper() {
+            let above = self.in_upper_target(|this| {
+                this.render_target_offscreen(&upper.scene, upper.bounds.size)
+            })?;
+            draw_over(&mut image, &above, upper.bounds.origin);
+        }
+        Ok(image)
+    }
+
+    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    fn render_target_offscreen(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<RgbaImage> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
@@ -997,21 +1158,18 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<()> {
         let glass_optics = scene.glass.iter().any(Glass::uses_optics);
         if instance_bindings.glass.is_some() {
             self.prepare_glass_pipelines(glass_optics)?;
         }
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue
-            .commandBuffer()
-            .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
         let preserve_depth = cfg!(target_os = "macos") && glass_uses_pyramid(&scene.glass);
         let depth_texture = self.depth_texture_matching(texture, preserve_depth)?;
         let depth_scale = quad_depth_scale(instance_bindings.quad_count);
         let mut command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
+            command_buffer,
             texture,
             &depth_texture,
             viewport_size,
@@ -1135,10 +1293,10 @@ impl MetalRenderer {
                     if samples_pyramid && pyramid_dirty {
                         command_encoder.setDepthStoreAction(MTLStoreAction::Store);
                         command_encoder.endEncoding();
-                        self.blur_for_glass(texture, viewport_size, &command_buffer)?;
+                        self.blur_for_glass(texture, viewport_size, command_buffer)?;
                         pyramid_dirty = false;
                         command_encoder = new_command_encoder_for_texture(
-                            &command_buffer,
+                            command_buffer,
                             texture,
                             &depth_texture,
                             viewport_size,
@@ -1186,7 +1344,7 @@ impl MetalRenderer {
         }
         command_encoder.endEncoding();
 
-        Ok(command_buffer)
+        Ok(())
     }
 
     fn update_glass_textures(&mut self, size: Size<DevicePixels>) -> Result<()> {
@@ -1897,6 +2055,24 @@ fn new_command_encoder_for_texture(
         );
     }
     Ok(command_encoder)
+}
+
+/// Puts the upper layer's image over the window's, without the app's view between them.
+#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+fn draw_over(image: &mut RgbaImage, above: &RgbaImage, at: gpui::Point<DevicePixels>) {
+    for (x, y, over) in above.enumerate_pixels() {
+        let (Some(x), Some(y)) = (x.checked_add_signed(at.x.0), y.checked_add_signed(at.y.0))
+        else {
+            continue;
+        };
+        if let Some(under) = image.get_pixel_mut_checked(x, y) {
+            // What a target holds is premultiplied.
+            let rest = 255 - u32::from(over[3]);
+            for (under, over) in under.0.iter_mut().zip(over.0) {
+                *under = (u32::from(over) + (u32::from(*under) * rest + 127) / 255).min(255) as u8;
+            }
+        }
+    }
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -3585,5 +3761,184 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    const UPPER_WINDOW: Size<DevicePixels> = Size {
+        width: DevicePixels(160),
+        height: DevicePixels(120),
+    };
+
+    /// Shapes whose shaders work from a pixel's position: rounded and gradient quads, a
+    /// shadow, a dashed border and a wavy underline, all over `content`.
+    fn insert_upper_content(scene: &mut Scene, content: Bounds<ScaledPixels>) {
+        let mask = ContentMask { bounds: content };
+        let inside = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: content.origin + gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        scene.insert_primitive(gpui::Quad {
+            bounds: content,
+            content_mask: mask,
+            background: gpui::linear_gradient(
+                30.,
+                gpui::linear_color_stop(gpui::red(), 0.),
+                gpui::linear_color_stop(gpui::blue(), 1.),
+            ),
+            ..Default::default()
+        });
+        scene.insert_primitive(gpui::Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(4.),
+            bounds: inside(6., 6., 20., 14.),
+            corner_radii: gpui::Corners::all(ScaledPixels(5.)),
+            content_mask: mask,
+            color: gpui::black(),
+            shape_bounds: inside(6., 6., 20., 14.),
+            shape_corner_radii: gpui::Corners::all(ScaledPixels(5.)),
+            inset: false.into(),
+            pad: 0,
+        });
+        scene.insert_primitive(gpui::Quad {
+            bounds: inside(30., 5., 24., 18.),
+            content_mask: mask,
+            background: gpui::green().into(),
+            border_color: gpui::white(),
+            border_style: gpui::BorderStyle::Dashed,
+            border_widths: gpui::Edges::all(ScaledPixels(2.)),
+            corner_radii: gpui::Corners::all(ScaledPixels(6.)),
+            ..Default::default()
+        });
+        scene.insert_primitive(gpui::Underline {
+            order: 0,
+            pad: 0,
+            bounds: inside(4., 28., 50., 6.),
+            content_mask: mask,
+            color: gpui::yellow(),
+            thickness: ScaledPixels(1.),
+            wavy: true.into(),
+        });
+    }
+
+    /// The window's ground, with the content over it directly or in the upper layer.
+    fn upper_scene(content: Bounds<ScaledPixels>, upper: bool) -> Scene {
+        let window = Bounds {
+            origin: Point::default(),
+            size: UPPER_WINDOW.map(|value| ScaledPixels(value.0 as f32)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds: window,
+            content_mask: ContentMask { bounds: window },
+            background: gpui::hsla(0.6, 0.4, 0.5, 1.).into(),
+            ..Default::default()
+        });
+        if upper {
+            let layer = gpui::UpperLayer {
+                owner: gpui::EntityId::from(1),
+                bounds: content.map(|value| gpui::px(value.0)),
+                corner_radius: gpui::px(0.),
+                style: 0,
+                commit: std::rc::Rc::new(|| {}),
+            };
+            scene.start_upper(layer, 1.);
+        }
+        insert_upper_content(&mut scene, content);
+        if upper {
+            scene.end_upper();
+        }
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn content_in_the_upper_layer_has_the_pixels_it_would_have_in_the_window() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        for (x, y) in [(0., 0.), (41., 37.), (40.5, 36.25)] {
+            let content = Bounds {
+                origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+                size: size(ScaledPixels(60.), ScaledPixels(62.)),
+            };
+            let direct =
+                renderer.render_scene_to_image(&upper_scene(content, false), UPPER_WINDOW)?;
+            let upper =
+                renderer.render_scene_to_image(&upper_scene(content, true), UPPER_WINDOW)?;
+            for (x, y, pixel) in upper.enumerate_pixels() {
+                let expected = direct.get_pixel(x, y);
+                let far = pixel
+                    .0
+                    .iter()
+                    .zip(expected.0)
+                    .any(|(a, b)| a.abs_diff(b) > 2);
+                assert!(!far, "{content:?} at {x}, {y}: {pixel:?}, not {expected:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A window with an upper layer that shows nothing draws, takes and keeps what one
+    /// without any does. (Vesper: no popup, no extra GPU work.)
+    #[test]
+    fn a_frame_without_upper_content_takes_nothing_for_the_upper_layer() -> Result<()> {
+        let content = Bounds {
+            origin: gpui::point(ScaledPixels(20.), ScaledPixels(20.)),
+            size: size(ScaledPixels(60.), ScaledPixels(62.)),
+        };
+        let mut renderer = MetalRenderer::new(Default::default(), true, false)?;
+        renderer.update_drawable_size(UPPER_WINDOW);
+        let layer = renderer.renew_upper_layer().unwrap();
+        let untouched = layer.drawableSize();
+        let takes = |renderer: &MetalRenderer| {
+            let upper = &renderer.upper;
+            upper.depth_texture.is_some() || upper.memoryless_depth_texture.is_some()
+        };
+        assert!(renderer.draw_with_resize_extent(&upper_scene(content, false), None));
+        assert_eq!(layer.drawableSize(), untouched);
+        assert!(!takes(&renderer));
+        assert!(renderer.draw_with_resize_extent(&upper_scene(content, true), None));
+        assert_eq!(layer.drawableSize(), CGSize::new(60., 62.));
+        assert!(takes(&renderer));
+        assert!(!layer.isOpaque());
+        assert_eq!(layer.maximumDrawableCount(), 2);
+        assert!(layer.allowsNextDrawableTimeout());
+        // Two targets of two sizes, drawn in turn, remake no depth texture.
+        let depth = |renderer: &MetalRenderer| {
+            let own = (renderer.memoryless_depth_texture.as_ref())
+                .or(renderer.depth_texture.as_ref())
+                .map(Retained::as_ptr);
+            let upper = (renderer.upper.memoryless_depth_texture.as_ref())
+                .or(renderer.upper.depth_texture.as_ref())
+                .map(Retained::as_ptr);
+            (own, upper)
+        };
+        let first = depth(&renderer);
+        assert!(renderer.draw_with_resize_extent(&upper_scene(content, true), None));
+        assert_eq!(depth(&renderer), first);
+        // Released, it is an empty layer again.
+        let fresh = renderer.renew_upper_layer().unwrap();
+        assert!(!std::ptr::eq(&*fresh, &*layer) && !takes(&renderer));
+        Ok(())
+    }
+
+    /// Both layers present inside a transaction, or neither: a size no drawable can have
+    /// leaves the window's own frame unpresented too.
+    #[test]
+    fn a_frame_presents_both_layers_or_neither() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), true, false)?;
+        renderer.update_drawable_size(UPPER_WINDOW);
+        let layer = renderer.renew_upper_layer().unwrap();
+        renderer.set_presents_with_transaction(true);
+        assert!(layer.presentsWithTransaction());
+        let epoch = |renderer: &MetalRenderer| renderer.async_presents.state.lock().epoch;
+        let at = |width: f32| Bounds {
+            origin: gpui::point(ScaledPixels(20.), ScaledPixels(20.)),
+            size: size(ScaledPixels(width), ScaledPixels(62.)),
+        };
+        assert!(!renderer.draw_with_resize_extent(&upper_scene(at(1e6), true), None));
+        assert_eq!(epoch(&renderer), 0, "nothing was presented");
+        assert!(renderer.draw_with_resize_extent(&upper_scene(at(60.), true), None));
+        assert_eq!(epoch(&renderer), 1);
+        renderer.set_presents_with_transaction(false);
+        assert!(!layer.presentsWithTransaction());
+        Ok(())
     }
 }
