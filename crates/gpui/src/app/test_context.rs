@@ -762,6 +762,42 @@ impl TestAppContext {
             .unwrap();
     }
 
+    /// Delivers a frame to the window as the platform would: it draws what changed and
+    /// presents.
+    pub fn simulate_present(&self, window: AnyWindowHandle) {
+        self.test_window(window)
+            .simulate_frame_request(crate::RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+    }
+
+    /// Presents the frame a test drew last, as [`Self::simulate_present`] without a new one.
+    pub fn present_drawn(&self, window: AnyWindowHandle) {
+        self.app
+            .borrow_mut()
+            .update_window(window, |_, window, _| window.present())
+            .expect("window not found");
+    }
+
+    /// Every commit that placed the window's upper layer, or hid it. `None` without one.
+    pub fn upper_layer_commits(
+        &self,
+        window: AnyWindowHandle,
+    ) -> Option<Vec<Option<crate::UpperPlace>>> {
+        self.test_window(window).upper_layer_commits()
+    }
+
+    /// How often the window's hidden upper layer gave back what it draws with.
+    pub fn upper_layer_releases(&self, window: AnyWindowHandle) -> usize {
+        self.test_window(window).upper_layer_releases()
+    }
+
+    /// Whether the window finds no drawable for a frame.
+    pub fn starve_upper_layer(&self, window: AnyWindowHandle, starved: bool) {
+        self.test_window(window).starve_upper_layer(starved);
+    }
+
     /// Set a name for this App.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_name(&mut self, name: &'static str) {

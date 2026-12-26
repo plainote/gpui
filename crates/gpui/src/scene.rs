@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges,
-    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
-    TimedTransformation, bounds_tree::BoundsTree,
+    EntityId, HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels,
+    Size, TimedTransformation, UpperLayer, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -67,6 +67,29 @@ pub struct Scene {
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     pub glass: Vec<Glass>,
+    upper: Option<UpperContent>,
+    /// Subtracted from every primitive, for the scene of an upper layer's own target.
+    origin: Point<ScaledPixels>,
+}
+
+/// What a frame puts in the window's upper layer. For one window with two layers of glass,
+/// only: see `window/upper_layer.rs`.
+#[doc(hidden)]
+pub enum UpperContent {
+    Painted(Box<PaintedUpper>),
+    /// The layer keeps what it shows of this owner's.
+    Held(EntityId),
+}
+
+#[doc(hidden)]
+pub struct PaintedUpper {
+    pub layer: UpperLayer,
+    /// The layer's own target, in the window.
+    pub bounds: Bounds<DevicePixels>,
+    /// What is drawn there, in the target's own coordinates: shaders place shapes by a
+    /// pixel's position in its target.
+    pub scene: Scene,
+    open: bool,
 }
 
 #[expect(missing_docs)]
@@ -89,6 +112,60 @@ impl Scene {
         self.native_views.clear();
         self.animations.clear();
         self.glass.clear();
+        self.upper = None;
+    }
+
+    #[doc(hidden)]
+    pub fn upper(&self) -> Option<&UpperContent> {
+        self.upper.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn painted_upper(&self) -> Option<&PaintedUpper> {
+        match &self.upper {
+            Some(UpperContent::Painted(painted)) if !painted.bounds.is_empty() => Some(painted),
+            _ => None,
+        }
+    }
+
+    fn open_upper(&mut self) -> Option<&mut Scene> {
+        match &mut self.upper {
+            Some(UpperContent::Painted(painted)) if painted.open => Some(&mut painted.scene),
+            _ => None,
+        }
+    }
+
+    /// Until [`Self::end_upper`], what is inserted goes to the upper layer's scene. The mark
+    /// is a paint operation, so a view that is reused replays it.
+    #[doc(hidden)]
+    pub fn start_upper(&mut self, layer: UpperLayer, scale_factor: f32) {
+        debug_assert!(self.upper.is_none(), "one upper layer a frame");
+        let bounds = crate::window::device_bounds(layer.bounds, scale_factor);
+        self.paint_operations
+            .push(PaintOperation::StartUpper(layer.clone(), scale_factor));
+        self.upper = Some(UpperContent::Painted(Box::new(PaintedUpper {
+            layer,
+            bounds,
+            scene: Scene {
+                origin: bounds.origin.map(|at| ScaledPixels(at.0 as f32)),
+                ..Scene::default()
+            },
+            open: true,
+        })));
+    }
+
+    #[doc(hidden)]
+    pub fn end_upper(&mut self) {
+        if let Some(UpperContent::Painted(painted)) = &mut self.upper {
+            painted.open = false;
+        }
+        self.paint_operations.push(PaintOperation::EndUpper);
+    }
+
+    pub(crate) fn hold_upper(&mut self, owner: EntityId) {
+        debug_assert!(self.upper.is_none(), "one upper layer a frame");
+        self.upper = Some(UpperContent::Held(owner));
+        self.paint_operations.push(PaintOperation::HoldUpper(owner));
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -100,6 +177,7 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        animation.upper = self.open_upper().is_some();
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
@@ -124,11 +202,20 @@ impl Scene {
     /// synced animation clock, without the scene being rebuilt.
     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
         for animation in &self.animations {
-            let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
+            let (sprites, origin) = match &mut self.upper {
+                Some(UpperContent::Painted(painted)) if animation.upper => {
+                    let scene = &mut painted.scene;
+                    (&mut scene.monochrome_sprites, scene.origin)
+                }
+                _ => (&mut self.monochrome_sprites, self.origin),
+            };
+            let Some(sprite) = sprites.get_mut(animation.sprite_index) else {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = pose
+                .into_matrix(animation.center, animation.scale_factor)
+                .within(origin);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -138,6 +225,11 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if let Some(upper) = self.open_upper() {
+            upper.push_layer();
+            self.paint_operations.push(PaintOperation::StartLayer);
+            return;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -150,6 +242,11 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if let Some(upper) = self.open_upper() {
+            upper.pop_layer();
+            self.paint_operations.push(PaintOperation::EndLayer);
+            return;
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             while let Some(layer) = self.layers.pop_front() {
@@ -236,6 +333,19 @@ impl Scene {
         if clipped_bounds.is_empty() {
             return false;
         }
+        if let Some(upper) = self.open_upper() {
+            upper.try_insert_primitive(primitive.clone());
+            self.paint_operations
+                .push(PaintOperation::Primitive(primitive));
+            return true;
+        }
+        debug_assert!(
+            !self.painted_upper().is_some_and(|upper| {
+                let above = upper.bounds.map(|value| ScaledPixels(value.0 as f32));
+                above.intersects(&clipped_bounds)
+            }),
+            "painted over the upper layer's bounds after it, so under it: {clipped_bounds:?}"
+        );
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last()
@@ -281,7 +391,10 @@ impl Scene {
         self.draw_order_offset + self.primitive_bounds.insert(bounds, kind, max_shared_kind)
     }
 
-    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+    fn push_primitive(&mut self, mut primitive: Primitive, order: DrawOrder) {
+        if self.origin != Point::default() {
+            primitive.move_within(self.origin);
+        }
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
@@ -329,6 +442,11 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartUpper(layer, scale_factor) => {
+                    self.start_upper(layer.clone(), *scale_factor)
+                }
+                PaintOperation::EndUpper => self.end_upper(),
+                PaintOperation::HoldUpper(owner) => self.hold_upper(*owner),
             }
         }
     }
@@ -354,6 +472,19 @@ impl Scene {
             .sort_by_key(|native_view| native_view.order);
         self.glass.sort_by_key(|glass| glass.order);
         self.keep_first_painted_native_views();
+        if let Some(UpperContent::Painted(painted)) = &mut self.upper {
+            debug_assert!(!painted.open, "unbalanced upper layer");
+            debug_assert!(
+                painted.scene.native_views.is_empty(),
+                "a native view is under the window's content, never in its upper layer"
+            );
+            painted.scene.finish();
+            for (index, sprite) in painted.scene.monochrome_sprites.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                    animation.sprite_index = index;
+                }
+            }
+        }
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -575,6 +706,9 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer,
     EndLayer,
+    StartUpper(UpperLayer, f32),
+    EndUpper,
+    HoldUpper(EntityId),
 }
 
 #[derive(Clone)]
@@ -622,6 +756,36 @@ impl Primitive {
             Primitive::NativeView(native_view) => &native_view.bounds,
             Primitive::Glass(glass) => &glass.bounds,
         }
+    }
+
+    /// Its place in a target that starts at `origin`.
+    fn move_within(&mut self, origin: Point<ScaledPixels>) {
+        let (bounds, mask) = match self {
+            Primitive::Shadow(shadow) => {
+                shadow.shape_bounds.origin -= origin;
+                (&mut shadow.bounds, &mut shadow.content_mask)
+            }
+            Primitive::Quad(quad) => (&mut quad.bounds, &mut quad.content_mask),
+            Primitive::Path(path) => {
+                path.origin = origin;
+                (&mut path.bounds, &mut path.paint.content_mask)
+            }
+            Primitive::Underline(underline) => (&mut underline.bounds, &mut underline.content_mask),
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.transformation = sprite.transformation.within(origin);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.transformation = sprite.transformation.within(origin);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
+            Primitive::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Primitive::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
+            Primitive::NativeView(view) => (&mut view.bounds, &mut view.content_mask),
+            Primitive::Glass(glass) => (&mut glass.bounds, &mut glass.content_mask),
+        };
+        bounds.origin -= origin;
+        mask.bounds.origin -= origin;
     }
 
     fn transformation(&self) -> TransformationMatrix {
@@ -1265,6 +1429,21 @@ impl TransformationMatrix {
         }
     }
 
+    /// The same transformation of positions counted from `origin`.
+    pub(crate) fn within(self, origin: Point<ScaledPixels>) -> Self {
+        let [[xx, xy], [yx, yy]] = self.rotation_scale;
+        let [x, y] = self.translation;
+        let (at_x, at_y) = (origin.x.0, origin.y.0);
+        Self {
+            rotation_scale: self.rotation_scale,
+            // Written so that a transformation that only moves stays exact.
+            translation: [
+                x + (xx - 1.) * at_x + xy * at_y,
+                y + yx * at_x + (yy - 1.) * at_y,
+            ],
+        }
+    }
+
     /// The smallest bounds that contain `bounds` once it is transformed.
     pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if *self == Self::unit() {
@@ -1350,6 +1529,8 @@ pub(crate) struct SpriteAnimation {
     scale_factor: f32,
     base_color: Hsla,
     sprite_index: usize,
+    /// The sprite is in the upper layer's scene.
+    upper: bool,
 }
 
 impl SpriteAnimation {
@@ -1364,6 +1545,7 @@ impl SpriteAnimation {
             scale_factor,
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
+            upper: false,
         }
     }
 }
@@ -1933,6 +2115,8 @@ pub struct PaintedPath {
     bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
     paint: PathPaint,
+    /// Where the path's target starts: its shared tiles are in the window's coordinates.
+    origin: Point<ScaledPixels>,
 }
 
 #[expect(missing_docs)]
@@ -1959,6 +2143,7 @@ impl PaintedPath {
             bounds: tiles.painted_bounds(),
             tiles: Rc::new(tiles),
             paint,
+            origin: Point::default(),
         }
     }
 
@@ -1974,6 +2159,7 @@ impl PaintedPath {
     ) {
         let paint_index = paints.len() as u32;
         let curve_start = curves.len() as u32;
+        let first_tile = tiles.len();
         paints.push(self.paint);
         curves.extend_from_slice(self.tiles.curves());
         tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
@@ -1981,6 +2167,24 @@ impl PaintedPath {
             curve_start: curve_start + tile.curve_start,
             ..*tile
         }));
+        if self.origin != Point::default() {
+            // The mask was moved with the primitive.
+            if let Some(paint) = paints.last_mut() {
+                paint.bounds.origin -= self.origin;
+            }
+            let origin = self.origin.map(|value| value.0);
+            for curve in &mut curves[curve_start as usize..] {
+                curve.p0 -= origin;
+                curve.p1 -= origin;
+            }
+            for tile in &mut tiles[first_tile..] {
+                tile.top_left -= origin;
+                tile.bottom_right -= origin;
+                tile.reference -= origin;
+                tile.curves_top_left -= origin;
+                tile.curves_bottom_right -= origin;
+            }
+        }
     }
 }
 
@@ -2693,5 +2897,96 @@ mod glass_optics_tests {
         );
         assert!(s[0] - s[1] > c[0] - c[1]);
         assert_eq!(tone(c, &GlassOptics::default()), c);
+    }
+
+    /// A rotated sprite covers the same pixels when positions are counted from the target.
+    #[test]
+    fn a_transformation_within_a_target_moves_with_its_origin() {
+        let place = |x: f32, y: f32| crate::point(ScaledPixels(x), ScaledPixels(y));
+        let origin = place(30., 12.);
+        let spin = TransformationMatrix::unit()
+            .translate(place(41., 25.))
+            .rotate(crate::radians(0.7))
+            .translate(place(-41., -25.));
+        for at in [place(41., 25.), place(50., 20.)] {
+            let there = spin.apply(at.map(|value| crate::px(value.0)));
+            let here = spin
+                .within(origin)
+                .apply((at - origin).map(|value| crate::px(value.0)));
+            let moved = here + origin.map(|value| crate::px(value.0));
+            assert!((there.x - moved.x).abs() < crate::px(1e-3));
+            assert!((there.y - moved.y).abs() < crate::px(1e-3));
+        }
+        assert_eq!(
+            TransformationMatrix::unit().within(origin),
+            TransformationMatrix::unit()
+        );
+    }
+
+    #[test]
+    fn an_animated_sprite_keeps_moving_in_the_upper_layer_and_when_it_is_replayed() {
+        let square = |x: f32| Bounds {
+            origin: crate::point(ScaledPixels(x), ScaledPixels(0.)),
+            size: crate::size(ScaledPixels(10.), ScaledPixels(10.)),
+        };
+        let sprite = |x: f32| MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            color: crate::red(),
+            transformation: TransformationMatrix::unit(),
+        };
+        let animation = || {
+            let spin = TimedTransformation::rotation(Duration::from_secs(1), Default::default());
+            SpriteAnimation::new(spin, Point::default(), 1.)
+        };
+        let mut first = Scene::default();
+        first.insert_animated_sprite(sprite(0.), animation());
+        first.start_upper(
+            UpperLayer {
+                owner: EntityId::from(1),
+                bounds: Bounds::new(crate::point(crate::px(40.), crate::px(0.)), {
+                    crate::size(crate::px(20.), crate::px(20.))
+                }),
+                corner_radius: crate::px(0.),
+                style: 0,
+                commit: Rc::new(|| {}),
+            },
+            1.,
+        );
+        first.insert_animated_sprite(sprite(40.), animation());
+        first.end_upper();
+        first.finish();
+        let mut second = Scene::default();
+        second.replay(0..first.len(), &first);
+        second.finish();
+        for scene in [&mut first, &mut second] {
+            scene.advance_animations(Duration::from_millis(250));
+            let upper = scene.painted_upper().unwrap();
+            assert_eq!(scene.monochrome_sprites.len(), 1);
+            assert_eq!(upper.scene.monochrome_sprites.len(), 1);
+            let (below, above) = (
+                scene.monochrome_sprites[0],
+                upper.scene.monochrome_sprites[0],
+            );
+            assert_ne!(below.transformation, TransformationMatrix::unit());
+            assert_eq!(above.bounds, square(0.));
+            assert_eq!(
+                above.transformation,
+                below
+                    .transformation
+                    .within(crate::point(ScaledPixels(40.), ScaledPixels(0.)))
+            );
+        }
     }
 }

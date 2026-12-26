@@ -73,10 +73,15 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod native_view;
 mod prompts;
+mod upper_layer;
 
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
+pub(crate) use upper_layer::device_bounds;
+pub use upper_layer::{
+    PlatformUpperLayer, UpperLayer, UpperLayerHandle, UpperLayerState, UpperPlace, UpperStep,
+};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -4444,7 +4449,7 @@ impl Window {
     }
 
     #[profiling::function]
-    fn present(&mut self) {
+    pub(crate) fn present(&mut self) {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
