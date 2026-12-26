@@ -1399,6 +1399,19 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<Box<dyn std::any::Any>> {
         None
     }
+    /// Puts `view` above the window's content and an empty layer above it. For one window with
+    /// two layers of glass, only: see `window/upper_layer.rs`. `None` where there is none.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Window::attach_upper_layer`](crate::Window::attach_upper_layer).
+    #[doc(hidden)]
+    unsafe fn attach_upper_layer(
+        &self,
+        _view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn crate::PlatformUpperLayer>> {
+        None
+    }
     /// Gives keyboard input to the native view, or back to the window's own
     /// content for `None`.
     fn set_focused_native_view(&self, _id: Option<crate::NativeViewId>) {}

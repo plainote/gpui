@@ -75,6 +75,7 @@ use std::{
 };
 
 mod native_views;
+mod upper_layer;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
 
@@ -718,6 +719,7 @@ struct MacWindowState {
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
+    upper_layer: Option<upper_layer::UpperLayer>,
 }
 
 impl MacWindowState {
@@ -1253,6 +1255,7 @@ impl MacWindow {
                     accesskit_adapter: None,
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
+                    upper_layer: None,
                 })
             });
             let mut window = Self(state, marker, view_link);
@@ -2297,6 +2300,7 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
+        let placing = upper_layer::begin(&self.0, scene);
         let mut this = self.0.lock();
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
@@ -2310,9 +2314,15 @@ impl PlatformWindow for MacWindow {
             }
             viewport
         });
-        this.renderer.draw_with_resize_extent(scene, resize_extent);
+        let drawn = this.renderer.draw_with_resize_extent(scene, resize_extent);
+        if !drawn && this.upper_layer.is_some() {
+            this.renderer.ask_present_again();
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+        if let Some(placing) = placing {
+            placing.commit(&self.0, scene, drawn);
+        }
     }
 
     unsafe fn attach_native_view(
@@ -2323,6 +2333,15 @@ impl PlatformWindow for MacWindow {
         // SAFETY: The caller guarantees `view` is a live `NSView` with no superview, and
         // platform windows are only used on the main thread.
         unsafe { native_views::attach(&self.0, id, view) }
+    }
+
+    unsafe fn attach_upper_layer(
+        &self,
+        view: NonNull<c_void>,
+    ) -> Option<Box<dyn gpui::PlatformUpperLayer>> {
+        // SAFETY: The caller guarantees `view` is a live `NSView` with no superview, and
+        // platform windows are only used on the main thread.
+        unsafe { upper_layer::attach(&self.0, view) }
     }
 
     fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
@@ -3546,7 +3565,11 @@ fn update_window_drawable_size(window_state: &Rc<Mutex<MacWindowState>>, update_
             state.resize_callback.take(),
         )
     };
-    let content_size = || window.contentView().map_or_default(|view| view.frame().size);
+    let content_size = || {
+        window
+            .contentView()
+            .map_or_default(|view| view.frame().size)
+    };
     let to_pixels = |size: NSSize| gpui::size(px(size.width as f32), px(size.height as f32));
     let scale_factor = || get_scale_factor(Retained::as_ptr(&window).cast_mut().cast());
 
@@ -3554,7 +3577,11 @@ fn update_window_drawable_size(window_state: &Rc<Mutex<MacWindowState>>, update_
         if update_scale {
             layer.setContentsScale(f64::from(scale_factor()));
         }
-        let extent = if update_scale { content_size() } else { view.frame().size };
+        let extent = if update_scale {
+            content_size()
+        } else {
+            view.frame().size
+        };
         let drawable_size = to_pixels(extent).to_device_pixels(scale_factor());
         layer.setDrawableSize(NSSize::new(
             f64::from(drawable_size.width.0),

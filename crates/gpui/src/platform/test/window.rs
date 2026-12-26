@@ -1,10 +1,11 @@
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
     HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformUpperLayer,
+    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TestDisplay,
+    TestPlatform, TextInputConfiguration, TextInputStateChange, UpperLayerState, UpperPlace,
+    UpperStep, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowInsets, WindowParams, WindowVisibility,
 };
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
@@ -36,6 +37,7 @@ pub(crate) struct TestWindowState {
     close_callback: Option<Box<dyn FnOnce()>>,
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
+    upper_layer: Option<TestUpperLayer>,
     focused_native_view: Option<NativeViewId>,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
@@ -68,6 +70,51 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+}
+
+/// A window's upper layer as its commits left it. Nothing is drawn.
+#[derive(Default)]
+struct TestUpperLayer {
+    state: UpperLayerState,
+    /// Every commit that placed or hid it.
+    commits: Vec<Option<UpperPlace>>,
+    releases: usize,
+    /// A drawable is missing: a frame changes nothing and is asked for again.
+    starved: bool,
+}
+
+struct TestUpperLayerHandle(Weak<Mutex<TestWindowState>>);
+
+impl PlatformUpperLayer for TestUpperLayerHandle {
+    fn is_shown(&self) -> bool {
+        self.0.upgrade().is_some_and(|state| {
+            let state = state.lock();
+            let layer = state.upper_layer.as_ref();
+            layer.is_some_and(|layer| layer.state.up().is_some())
+        })
+    }
+
+    fn release(&self) {
+        let Some(state) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = state.lock();
+        let on_screen = state.visibility == WindowVisibility::Visible;
+        if let Some(layer) = &mut state.upper_layer
+            && (layer.state.up().is_none() || !on_screen)
+        {
+            layer.state.placed(None);
+            layer.releases += 1;
+        }
+    }
+}
+
+impl Drop for TestUpperLayerHandle {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.upgrade() {
+            state.lock().upper_layer = None;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -148,6 +195,7 @@ impl TestWindow {
             display_changed_callback: None,
             appearance_change_callback: None,
             attached_native_views: Rc::new(Cell::new(0)),
+            upper_layer: None,
             focused_native_view: None,
             hit_test_native_view_callback: None,
             native_view_focused_callback: None,
@@ -328,6 +376,28 @@ impl TestWindow {
     /// How many native views are attached to the window.
     pub fn attached_native_view_count(&self) -> usize {
         self.0.lock().attached_native_views.get()
+    }
+
+    /// Every commit that placed the window's upper layer, or hid it. `None` without one.
+    pub fn upper_layer_commits(&self) -> Option<Vec<Option<UpperPlace>>> {
+        let state = self.0.lock();
+        state
+            .upper_layer
+            .as_ref()
+            .map(|layer| layer.commits.clone())
+    }
+
+    /// How often the hidden upper layer gave back what it draws with.
+    pub fn upper_layer_releases(&self) -> usize {
+        let state = self.0.lock();
+        state.upper_layer.as_ref().map_or(0, |layer| layer.releases)
+    }
+
+    /// Whether the window finds no drawable for a frame.
+    pub fn starve_upper_layer(&self, starved: bool) {
+        if let Some(layer) = &mut self.0.lock().upper_layer {
+            layer.starved = starved;
+        }
     }
 
     /// The native view the window last gave keyboard input to.
@@ -725,6 +795,19 @@ impl PlatformWindow for TestWindow {
         Some(Box::new(Attachment(attached_native_views)))
     }
 
+    /// Never reads `_view`, so tests may pass a dangling pointer.
+    unsafe fn attach_upper_layer(
+        &self,
+        _view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn PlatformUpperLayer>> {
+        let mut state = self.0.lock();
+        if state.upper_layer.is_some() {
+            return None;
+        }
+        state.upper_layer = Some(TestUpperLayer::default());
+        Some(Box::new(TestUpperLayerHandle(Rc::downgrade(&self.0))))
+    }
+
     fn set_focused_native_view(&self, id: Option<NativeViewId>) {
         self.0.lock().focused_native_view = id;
     }
@@ -756,6 +839,23 @@ impl PlatformWindow for TestWindow {
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
+        }
+        let height = state.bounds.size.height;
+        let Some(layer) = &mut state.upper_layer else {
+            return;
+        };
+        if layer.starved {
+            return;
+        }
+        if let UpperStep::Place(up) = layer.state.step(scene, height, scale_factor) {
+            layer.state.placed(up);
+            layer.commits.push(up);
+            drop(state);
+            if up.is_some()
+                && let Some(painted) = scene.painted_upper()
+            {
+                (painted.layer.commit)();
+            }
         }
     }
 
