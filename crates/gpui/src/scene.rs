@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges,
-    EntityId, HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels,
-    Size, TimedTransformation, UpperLayer, bounds_tree::BoundsTree,
+    EntityId, HitboxId, Hsla, NativeViewId, PaintOpening, Path, PathTiles, Pixels, Point, Radians,
+    ScaledPixels, Size, TimedTransformation, UpperLayer, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -43,7 +43,7 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether the layer must preserve paint order around a native view or glass.
+    /// Whether the layer must preserve paint order around a native view, glass or an opening.
     has_compositing_boundary: bool,
 }
 
@@ -53,7 +53,8 @@ pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree,
     draw_order_offset: DrawOrder,
-    glass_order: Option<DrawOrder>,
+    /// The order of the glass or opening that nothing else has been painted after yet.
+    barrier: Option<(DrawOrder, PrimitiveKind)>,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
     pub shadows: Vec<Shadow>,
@@ -67,6 +68,7 @@ pub struct Scene {
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     pub glass: Vec<Glass>,
+    pub openings: Vec<PaintOpening>,
     upper: Option<UpperContent>,
     /// Subtracted from every primitive, for the scene of an upper layer's own target.
     origin: Point<ScaledPixels>,
@@ -98,7 +100,7 @@ impl Scene {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.draw_order_offset = 0;
-        self.glass_order = None;
+        self.barrier = None;
         self.layer_stack.clear();
         self.layers.clear();
         self.paths.clear();
@@ -112,6 +114,7 @@ impl Scene {
         self.native_views.clear();
         self.animations.clear();
         self.glass.clear();
+        self.openings.clear();
         self.upper = None;
     }
 
@@ -277,7 +280,7 @@ impl Scene {
                 continue;
             };
             let kind = primitive.kind();
-            if matches!(kind, PrimitiveKind::NativeView | PrimitiveKind::Glass) {
+            if kind.is_compositing_boundary() {
                 let primitive = primitive.clone();
                 self.insert_layer_part(&part);
                 part.clear();
@@ -352,8 +355,7 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_compositing_boundary |=
-                matches!(kind, PrimitiveKind::NativeView | PrimitiveKind::Glass);
+            layer.has_compositing_boundary |= kind.is_compositing_boundary();
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
@@ -377,13 +379,18 @@ impl Scene {
         // A backdrop reads beyond the glass's bounds. Keep earlier and later
         // draws on their own sides of it, even when their bounds don't overlap.
         // Consecutive glass shapes share one order and one backdrop.
-        if kind == PrimitiveKind::Glass {
-            let order = self.draw_order_offset + self.primitive_bounds.max_order();
-            self.glass_order = Some(order);
+        // An opening is the same kind of barrier, with an order apart from glass beside it.
+        if matches!(kind, PrimitiveKind::Glass | PrimitiveKind::Opening) {
+            let order = match self.barrier {
+                Some((order, other)) if other != kind => order + 1,
+                Some((order, _)) => order,
+                None => self.draw_order_offset + self.primitive_bounds.max_order(),
+            };
+            self.barrier = Some((order, kind));
             return order;
         }
-        if let Some(glass_order) = self.glass_order.take() {
-            self.draw_order_offset = glass_order;
+        if let Some((order, _)) = self.barrier.take() {
+            self.draw_order_offset = order;
             self.primitive_bounds.clear();
         }
         self.draw_order_offset + self.primitive_bounds.insert(bounds, kind, max_shared_kind)
@@ -421,6 +428,7 @@ impl Scene {
                 ..native_view
             }),
             Primitive::Glass(glass) => self.glass.push(Glass { order, ..glass }),
+            Primitive::Opening(opening) => self.openings.push(PaintOpening { order, ..opening }),
         }
     }
 
@@ -469,6 +477,7 @@ impl Scene {
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.glass.sort_by_key(|glass| glass.order);
+        self.openings.sort_by_key(|opening| opening.order);
         self.keep_first_painted_native_views();
         if let Some(UpperContent::Painted(painted)) = &mut self.upper {
             debug_assert!(!painted.open, "unbalanced upper layer");
@@ -591,6 +600,7 @@ impl Scene {
             native_views_iter: self.native_views.iter().peekable(),
             glass_start: 0,
             glass_iter: self.glass.iter().peekable(),
+            openings_start: 0,
             scene: self,
             glass_viewport,
             track_glass_reuse,
@@ -672,9 +682,15 @@ pub(crate) enum PrimitiveKind {
     Surface,
     NativeView,
     Glass,
+    Opening,
 }
 
 impl PrimitiveKind {
+    /// Whether what a layer paints before and after this kind can't share one order.
+    fn is_compositing_boundary(self) -> bool {
+        matches!(self, Self::NativeView | Self::Glass | Self::Opening)
+    }
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -713,6 +729,7 @@ pub enum Primitive {
     Surface(PaintSurface),
     NativeView(PaintNativeView),
     Glass(Glass),
+    Opening(PaintOpening),
 }
 
 #[expect(missing_docs)]
@@ -729,6 +746,7 @@ impl Primitive {
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
             Primitive::Glass(_) => PrimitiveKind::Glass,
+            Primitive::Opening(_) => PrimitiveKind::Opening,
         }
     }
 
@@ -744,6 +762,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
             Primitive::Glass(glass) => &glass.bounds,
+            Primitive::Opening(opening) => &opening.bounds,
         }
     }
 
@@ -754,6 +773,7 @@ impl Primitive {
                 | Primitive::Surface(_)
                 | Primitive::NativeView(_)
                 | Primitive::Glass(_)
+                | Primitive::Opening(_)
         );
         !other && self.transformation() == TransformationMatrix::unit()
     }
@@ -802,6 +822,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
             Primitive::Glass(glass) => &glass.content_mask,
+            Primitive::Opening(opening) => &opening.content_mask,
         }
     }
 }
@@ -834,6 +855,7 @@ struct BatchIterator<'a> {
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
     glass_start: usize,
     glass_iter: Peekable<slice::Iter<'a, Glass>>,
+    openings_start: usize,
     scene: &'a Scene,
     glass_viewport: Option<Size<DevicePixels>>,
     glass_blur_radius: Option<ScaledPixels>,
@@ -947,6 +969,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                                 .iter()
                                 .map(|v| visible(&v.bounds, &v.content_mask)),
                         ),
+                        PrimitiveBatch::Opening(index) => {
+                            let opening = &scene.openings[*index];
+                            drawn.push(visible(&opening.bounds, &opening.content_mask))
+                        }
                         PrimitiveBatch::Glass { .. } => {}
                     }
                 }
@@ -1001,8 +1027,15 @@ impl BatchIterator<'_> {
 
         let mut first = orders_and_kinds[0];
         let mut second = orders_and_kinds[1];
-        if let Some(glass) = self.glass_iter.peek() {
-            let candidate = (Some(glass.order), PrimitiveKind::Glass);
+        let glass = self.glass_iter.peek().map(|glass| glass.order);
+        let opening = self.scene.openings.get(self.openings_start);
+        for candidate in [
+            (glass, PrimitiveKind::Glass),
+            (opening.map(|opening| opening.order), PrimitiveKind::Opening),
+        ] {
+            if candidate.0.is_none() {
+                continue;
+            }
             if first.0.is_none() || sort_key(&candidate) < sort_key(&first) {
                 second = first;
                 first = candidate;
@@ -1185,6 +1218,10 @@ impl BatchIterator<'_> {
                     blur: true,
                 })
             }
+            PrimitiveKind::Opening => {
+                self.openings_start += 1;
+                Some(PrimitiveBatch::Opening(self.openings_start - 1))
+            }
         }
     }
 }
@@ -1223,6 +1260,8 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
         blur: bool,
     },
+    /// One opening: each sees what the one before it drew.
+    Opening(usize),
 }
 
 impl PrimitiveBatch {
@@ -1257,6 +1296,7 @@ impl PrimitiveBatch {
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
             Self::Glass { range, blur } => format!("glass ({}, blur: {blur})", range.len()),
+            Self::Opening(index) => format!("opening {index}"),
         }
     }
 }
@@ -2398,6 +2438,80 @@ mod glass_tests {
         scene.insert_primitive(glass(rect(320., 20., 50., 50.)));
         scene.finish();
         assert_eq!(blurs(&scene), [true, true]);
+    }
+
+    struct NoPainter;
+
+    impl crate::OpeningPainter for NoPainter {
+        #[cfg(target_os = "macos")]
+        fn prepare(&self, _: &crate::OpeningFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        fn draw(
+            &self,
+            _: &crate::OpeningFrame,
+            _: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLRenderCommandEncoder>,
+        ) {
+        }
+    }
+
+    /// Glass and openings beside each other stay in paint order, in a layer and replayed.
+    #[test]
+    fn openings_and_glass_keep_their_paint_order() {
+        let bounds = rect(0., 0., 100., 100.);
+        let opening = || PaintOpening {
+            order: 0,
+            bounds,
+            content_mask: mask(),
+            opacity: 1.,
+            painter: Rc::new(NoPainter),
+        };
+        let mut original = Scene::default();
+        original.push_layer();
+        original.insert_primitive(quad(rect(400., 400., 10., 10.)));
+        original.insert_primitive(glass(bounds));
+        original.insert_primitive(opening());
+        original.insert_primitive(opening());
+        original.insert_primitive(glass(bounds));
+        original.insert_primitive(quad(rect(400., 400., 10., 10.)));
+        original.pop_layer();
+        let mut replayed = Scene::default();
+        replayed.replay(0..original.len(), &original);
+        for mut scene in [original, replayed] {
+            scene.finish();
+            let labels: Vec<_> = scene.batches().map(|batch| batch.label()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "quads (1)",
+                    "glass (1, blur: true)",
+                    "opening 0",
+                    "opening 1",
+                    "glass (1, blur: true)",
+                    "quads (1)"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn glass_over_what_an_opening_drew_blurs_again() {
+        for (x, blur) in [(200., true), (600., false)] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(glass(rect(0., 0., 40., 40.)));
+            scene.insert_primitive(PaintOpening {
+                order: 0,
+                bounds: rect(x, 0., 40., 40.),
+                content_mask: mask(),
+                opacity: 1.,
+                painter: Rc::new(NoPainter),
+            });
+            scene.insert_primitive(glass(rect(200., 0., 40., 40.)));
+            scene.finish();
+            assert_eq!(blurs(&scene), [true, blur]);
+        }
     }
 
     #[test]

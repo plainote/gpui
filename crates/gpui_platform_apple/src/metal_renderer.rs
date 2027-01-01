@@ -5,6 +5,8 @@ use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, Glass, PaintSurface, PaintedPath,
     PaintedUpper, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
+#[cfg(target_os = "macos")]
+use gpui::{OpeningFrame, PaintOpening};
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -18,8 +20,6 @@ use objc2_core_video::{
 use objc2_foundation::{NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
-#[cfg(target_os = "macos")]
-use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
@@ -31,6 +31,8 @@ use objc2_metal::{
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+#[cfg(target_os = "macos")]
+use objc2_metal::{MTLCopyAllDevices, MTLScissorRect};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::{Condvar, Mutex};
 
@@ -856,9 +858,8 @@ impl MetalRenderer {
     }
 
     fn configure_glass_drawable(&mut self, scene: &Scene, layer: &CAMetalLayer) {
-        let readable = cfg!(target_os = "macos")
-            && self.default_framebuffer_only
-            && glass_uses_pyramid(&scene.glass);
+        let readable =
+            cfg!(target_os = "macos") && self.default_framebuffer_only && reads_picture(scene);
         if self.glass_drawable_readable != readable {
             layer.setFramebufferOnly(!readable);
             self.glass_drawable_readable = readable;
@@ -1165,7 +1166,7 @@ impl MetalRenderer {
             self.prepare_glass_pipelines(glass_optics)?;
         }
         let alpha = if self.opaque { 1. } else { 0. };
-        let preserve_depth = cfg!(target_os = "macos") && glass_uses_pyramid(&scene.glass);
+        let preserve_depth = cfg!(target_os = "macos") && reads_picture(scene);
         let depth_texture = self.depth_texture_matching(texture, preserve_depth)?;
         let depth_scale = quad_depth_scale(instance_bindings.quad_count);
         let mut command_encoder = new_command_encoder_for_texture(
@@ -1182,10 +1183,11 @@ impl MetalRenderer {
             }),
             preserve_depth,
         )?;
-        // Glass reads the color attachment. Each opaque pre-pass stops at
-        // the next glass batch so future quads cannot leak into that read.
+        // Glass and openings read the color attachment. Each opaque pre-pass stops at
+        // the next of them so future quads cannot leak into that read.
+        let (mut next_glass, mut next_opening) = (0, 0);
         let mut opaque_end = if preserve_depth {
-            glass_quad_limit(scene, 0, 0)
+            quad_limit_before_read(scene, 0, 0, 0)
         } else {
             instance_bindings.quad_count
         };
@@ -1322,19 +1324,59 @@ impl MetalRenderer {
                         &levels,
                         glass_optics,
                     );
-                    if opaque_end < scene.quads.len() {
-                        let next_opaque_end = glass_quad_limit(scene, range.end, opaque_end);
-                        if next_opaque_end > opaque_end {
-                            command_encoder.setViewport(full_viewport(viewport_size));
-                            self.draw_opaque_quads(
-                                opaque_end..next_opaque_end,
-                                instance_bindings,
-                                &command_encoder,
-                            );
-                            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
-                            opaque_end = next_opaque_end;
+                    next_glass = range.end;
+                }
+                #[cfg(target_os = "macos")]
+                PrimitiveBatch::Opening(index) => {
+                    next_opening = index + 1;
+                    let opening = &scene.openings[index];
+                    if let Some(frame) = opening_frame(opening, texture, command_buffer) {
+                        command_encoder.setDepthStoreAction(MTLStoreAction::Store);
+                        command_encoder.endEncoding();
+                        let prepared = opening.painter.prepare(&frame);
+                        command_encoder = new_command_encoder_for_texture(
+                            command_buffer,
+                            texture,
+                            &depth_texture,
+                            viewport_size,
+                            depth_scale,
+                            None,
+                            preserve_depth,
+                        )?;
+                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                        match prepared {
+                            Ok(()) => {
+                                command_encoder.setViewport(batch_viewport);
+                                command_encoder.setScissorRect(scissor(frame.clip));
+                                opening.painter.draw(&frame, &command_encoder);
+                                // What the next batches expect of the pass.
+                                command_encoder.setScissorRect(scissor(Bounds {
+                                    origin: Default::default(),
+                                    size: viewport_size,
+                                }));
+                                command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                                set_pass_globals(&command_encoder, viewport_size, depth_scale);
+                            }
+                            Err(error) => log::error!("an opening was left out: {error:#}"),
                         }
                     }
+                }
+                #[cfg(not(target_os = "macos"))]
+                PrimitiveBatch::Opening(_) => {}
+            }
+            // After a read, the opaque quads up to the next one.
+            if opaque_end < scene.quads.len() {
+                let next_opaque_end =
+                    quad_limit_before_read(scene, next_glass, next_opening, opaque_end);
+                if next_opaque_end > opaque_end {
+                    command_encoder.setViewport(full_viewport(viewport_size));
+                    self.draw_opaque_quads(
+                        opaque_end..next_opaque_end,
+                        instance_bindings,
+                        &command_encoder,
+                    );
+                    command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    opaque_end = next_opaque_end;
                 }
             }
         }
@@ -1977,13 +2019,67 @@ fn glass_uses_pyramid(glass: &[Glass]) -> bool {
     glass.iter().any(|shape| !shape.is_opaque())
 }
 
-fn glass_quad_limit(scene: &Scene, glass_start: usize, quad_start: usize) -> usize {
-    match scene.glass.get(glass_start) {
-        // Quads sort before glass at the same scene order.
-        Some(glass) => {
-            quad_start + scene.quads[quad_start..].partition_point(|quad| quad.order <= glass.order)
+/// Whether the frame stops somewhere to read what it has drawn so far.
+fn reads_picture(scene: &Scene) -> bool {
+    glass_uses_pyramid(&scene.glass) || !scene.openings.is_empty()
+}
+
+fn quad_limit_before_read(
+    scene: &Scene,
+    glass_start: usize,
+    opening_start: usize,
+    quad_start: usize,
+) -> usize {
+    let glass = scene.glass.get(glass_start).map(|glass| glass.order);
+    let opening = scene
+        .openings
+        .get(opening_start)
+        .map(|opening| opening.order);
+    match glass.into_iter().chain(opening).min() {
+        // Quads sort before glass and openings at the same scene order.
+        Some(order) => {
+            quad_start + scene.quads[quad_start..].partition_point(|quad| quad.order <= order)
         }
         None => scene.quads.len(),
+    }
+}
+
+/// What an opening's painter is handed, or `None` when its clip is outside the target.
+#[cfg(target_os = "macos")]
+fn opening_frame<'a>(
+    opening: &PaintOpening,
+    picture: &'a ProtocolObject<dyn MTLTexture>,
+    command_buffer: &'a ProtocolObject<dyn MTLCommandBuffer>,
+) -> Option<OpeningFrame<'a>> {
+    let pixels = |bounds: Bounds<ScaledPixels>| bounds.map(|v| DevicePixels(v.0.round() as i32));
+    let target = Bounds {
+        origin: Default::default(),
+        size: size(
+            DevicePixels(picture.width() as i32),
+            DevicePixels(picture.height() as i32),
+        ),
+    };
+    let bounds = pixels(opening.bounds);
+    let clip = bounds
+        .intersect(&pixels(opening.content_mask.bounds))
+        .intersect(&target);
+    (clip.size.width.0 > 0 && clip.size.height.0 > 0).then_some(OpeningFrame {
+        command_buffer,
+        picture,
+        depth_format: MTLPixelFormat::Depth32Float,
+        bounds,
+        clip,
+        opacity: opening.opacity,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn scissor(bounds: Bounds<DevicePixels>) -> MTLScissorRect {
+    MTLScissorRect {
+        x: bounds.origin.x.0 as usize,
+        y: bounds.origin.y.0 as usize,
+        width: bounds.size.width.0 as usize,
+        height: bounds.size.height.0 as usize,
     }
 }
 
@@ -2041,6 +2137,15 @@ fn new_command_encoder_for_texture(
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
         .context("creating render command encoder")?;
     command_encoder.setViewport(full_viewport(viewport_size));
+    set_pass_globals(&command_encoder, viewport_size, depth_scale);
+    Ok(command_encoder)
+}
+
+fn set_pass_globals(
+    command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    viewport_size: Size<DevicePixels>,
+    depth_scale: f32,
+) {
     // SAFETY: Metal copies the viewport and depth scale into their shader slots.
     unsafe {
         command_encoder.setVertexBytes_length_atIndex(
@@ -2054,7 +2159,6 @@ fn new_command_encoder_for_texture(
             GlobalInputIndex::DepthScale as usize,
         );
     }
-    Ok(command_encoder)
 }
 
 /// Puts the upper layer's image over the window's, without the app's view between them.
@@ -3939,6 +4043,299 @@ mod tests {
         assert_eq!(epoch(&renderer), 1);
         renderer.set_presents_with_transaction(false);
         assert!(!layer.presentsWithTransaction());
+        Ok(())
+    }
+
+    /// Keeps the picture it is handed and fills what it may draw to with one colour. It
+    /// writes over the pass's global values, as a painter with buffers of its own would.
+    #[cfg(target_os = "macos")]
+    struct TestPainter {
+        color: [f32; 4],
+        fails: bool,
+        pictures: std::cell::RefCell<
+            Vec<(
+                Retained<ProtocolObject<dyn MTLBuffer>>,
+                usize,
+                Bounds<DevicePixels>,
+            )>,
+        >,
+        draws: Cell<usize>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl TestPainter {
+        fn new(color: [f32; 4], fails: bool) -> std::rc::Rc<Self> {
+            std::rc::Rc::new(Self {
+                color,
+                fails,
+                pictures: Default::default(),
+                draws: Cell::new(0),
+            })
+        }
+
+        /// A pixel of the picture handed over in the `index`th call, as RGBA.
+        fn seen(&self, index: usize, x: usize, y: usize) -> [u8; 4] {
+            let (buffer, width, _) = &self.pictures.borrow()[index];
+            // SAFETY: The frame has completed, and the pixel lies within the copied picture.
+            let pixel = unsafe {
+                let start = buffer.contents().as_ptr().cast::<u8>();
+                ptr::read_unaligned(start.add((y * width + x) * 4).cast::<[u8; 4]>())
+            };
+            [pixel[2], pixel[1], pixel[0], pixel[3]]
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl gpui::OpeningPainter for TestPainter {
+        fn prepare(&self, frame: &OpeningFrame) -> Result<()> {
+            let (width, height) = (frame.picture.width(), frame.picture.height());
+            let buffer = frame
+                .command_buffer
+                .device()
+                .newBufferWithLength_options(
+                    width * height * 4,
+                    MTLResourceOptions::StorageModeShared,
+                )
+                .context("allocating the test's copy")?;
+            let blit = frame
+                .command_buffer
+                .blitCommandEncoder()
+                .context("creating the test's blit encoder")?;
+            // SAFETY: The buffer holds the whole picture at four bytes a pixel.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    frame.picture,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize { width, height, depth: 1 },
+                    &buffer,
+                    0,
+                    width * 4,
+                    width * height * 4,
+                );
+            }
+            blit.endEncoding();
+            self.pictures.borrow_mut().push((buffer, width, frame.clip));
+            anyhow::ensure!(!self.fails, "the test's painter fails");
+            Ok(())
+        }
+
+        fn draw(&self, frame: &OpeningFrame, pass: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+            self.draws.set(self.draws.get() + 1);
+            let device = pass.device();
+            let library = device
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str(
+                        "using namespace metal;
+                         vertex float4 fill_vertex(uint i [[vertex_id]]) {
+                           return float4(float2((i << 1) & 2, i & 2) * 2. - 1., 0., 1.);
+                         }
+                         fragment float4 fill_fragment(constant float4 *color [[buffer(0)]]) {
+                           return *color;
+                         }",
+                    ),
+                    None,
+                )
+                .unwrap();
+            let pipeline = build_pipeline_state(
+                &device,
+                &library,
+                "fill",
+                "fill_vertex",
+                "fill_fragment",
+                frame.picture.pixelFormat(),
+                true,
+            )
+            .unwrap();
+            pass.setRenderPipelineState(&pipeline);
+            let noise = [7f32; 4];
+            // SAFETY: Metal copies the values, and the triangle needs no buffers.
+            unsafe {
+                for slot in [
+                    GlobalInputIndex::ViewportSize as usize,
+                    GlobalInputIndex::DepthScale as usize,
+                ] {
+                    pass.setVertexBytes_length_atIndex(
+                        NonNull::from(&noise).cast(),
+                        mem::size_of_val(&noise),
+                        slot,
+                    );
+                }
+                pass.setFragmentBytes_length_atIndex(
+                    NonNull::from(&self.color).cast(),
+                    mem::size_of_val(&self.color),
+                    0,
+                );
+                pass.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn test_opening(
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        painter: &std::rc::Rc<TestPainter>,
+    ) -> PaintOpening {
+        PaintOpening {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds: mask },
+            opacity: 1.,
+            painter: painter.clone(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    #[cfg(target_os = "macos")]
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    #[cfg(target_os = "macos")]
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    /// The picture has what was painted before the opening and no opaque quad painted after
+    /// it, and that quad still covers what the painter drew.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_opening_sees_what_is_below_it_and_nothing_painted_later() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let painter = TestPainter::new([0., 1., 0., 1.], false);
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(optics_test_quad(all, gpui::red()));
+        scene.insert_primitive(test_opening(all, all, &painter));
+        let left = optics_test_rect(0., 0., 32., 64.);
+        scene.insert_primitive(optics_test_quad(left, gpui::blue()));
+        scene.pop_layer();
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let viewport = size(DevicePixels(64), DevicePixels(64));
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(painter.seen(0, 16, 32), RED);
+        assert_eq!(painter.seen(0, 48, 32), RED);
+        assert_eq!(image.get_pixel(16, 32).0, BLUE);
+        assert_eq!(image.get_pixel(48, 32).0, GREEN);
+
+        // The next frame has another size, and so has its picture.
+        renderer.render_scene_to_image(&scene, size(DevicePixels(48), DevicePixels(40)))?;
+        let pictures = painter.pictures.borrow();
+        let widths = pictures.iter().map(|(_, width, _)| *width);
+        assert_eq!(widths.collect::<Vec<_>>(), [64, 48]);
+        assert_eq!(pictures[1].2.size, size(DevicePixels(48), DevicePixels(40)));
+        Ok(())
+    }
+
+    /// A painter that draws everywhere reaches its content mask and no further, and what is
+    /// painted after it lands in its own place. An opening outside the window isn't called.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_opening_draws_only_inside_its_clip_and_leaves_the_pass_as_it_was() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let (painter, outside) = (
+            TestPainter::new([0., 1., 0., 1.], false),
+            TestPainter::new([0., 1., 0., 1.], false),
+        );
+        let mut scene = Scene::default();
+        scene.insert_primitive(optics_test_quad(all, gpui::red()));
+        scene.insert_primitive(test_opening(
+            optics_test_rect(8., 8., 100., 24.),
+            optics_test_rect(0., 0., 32., 64.),
+            &painter,
+        ));
+        let beyond = optics_test_rect(70., 0., 20., 20.);
+        scene.insert_primitive(test_opening(beyond, beyond, &outside));
+        scene.insert_primitive(gpui::Quad {
+            corner_radii: gpui::Corners::all(ScaledPixels(2.)),
+            ..optics_test_quad(optics_test_rect(40., 40., 16., 16.), gpui::blue())
+        });
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if (8..32).contains(&x) && (8..32).contains(&y) {
+                assert_eq!(pixel.0, GREEN, "inside, at {x}, {y}");
+            } else if !(40..56).contains(&x) || !(40..56).contains(&y) {
+                assert_eq!(pixel.0, RED, "outside, at {x}, {y}");
+            }
+        }
+        assert_eq!(image.get_pixel(48, 48).0, BLUE);
+        assert!(outside.pictures.borrow().is_empty() && outside.draws.get() == 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_second_of_two_openings_in_a_row_sees_what_the_first_drew() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let first = TestPainter::new([0., 1., 0., 1.], false);
+        let second = TestPainter::new([0., 0., 1., 1.], false);
+        let mut scene = Scene::default();
+        scene.insert_primitive(optics_test_quad(all, gpui::red()));
+        scene.insert_primitive(test_opening(all, all, &first));
+        let right = optics_test_rect(32., 0., 32., 64.);
+        scene.insert_primitive(test_opening(right, right, &second));
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+        assert_eq!(first.seen(0, 48, 32), RED);
+        assert_eq!(second.seen(0, 48, 32), GREEN);
+        assert_eq!(image.get_pixel(16, 32).0, GREEN);
+        assert_eq!(image.get_pixel(48, 32).0, BLUE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failing_painter_is_left_out_and_the_rest_of_the_frame_is_drawn() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let painter = TestPainter::new([0., 1., 0., 1.], true);
+        let mut scene = Scene::default();
+        scene.insert_primitive(optics_test_quad(all, gpui::red()));
+        scene.insert_primitive(test_opening(all, all, &painter));
+        let left = optics_test_rect(0., 0., 32., 64.);
+        scene.insert_primitive(optics_test_quad(left, gpui::blue()));
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+        assert_eq!(painter.pictures.borrow().len(), 1);
+        assert_eq!(painter.draws.get(), 0);
+        assert_eq!(image.get_pixel(16, 32).0, BLUE);
+        assert_eq!(image.get_pixel(48, 32).0, RED);
+        Ok(())
+    }
+
+    /// Only a frame with an opening keeps its depth and has a readable drawable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_frame_without_an_opening_takes_nothing_for_one() -> Result<()> {
+        let all = optics_test_rect(0., 0., 64., 64.);
+        let mut plain = Scene::default();
+        plain.insert_primitive(optics_test_quad(all, gpui::red()));
+        plain.finish();
+        let mut opened = Scene::default();
+        let painter = TestPainter::new([0., 1., 0., 1.], false);
+        opened.insert_primitive(test_opening(all, all, &painter));
+        opened.finish();
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let layer = renderer.layer.clone().context("the renderer's layer")?;
+        for (scene, readable) in [(&plain, false), (&opened, true), (&plain, false)] {
+            renderer.configure_glass_drawable(scene, &layer);
+            assert_eq!(layer.framebufferOnly(), !readable);
+        }
+        let viewport = size(DevicePixels(64), DevicePixels(64));
+        renderer.render_scene_to_image(&plain, viewport)?;
+        let kept = |renderer: &MetalRenderer| renderer.depth_texture.is_some();
+        assert_eq!(kept(&renderer), !renderer.is_apple_gpu);
+        renderer.render_scene_to_image(&opened, viewport)?;
+        assert!(kept(&renderer));
         Ok(())
     }
 }

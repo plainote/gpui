@@ -1732,6 +1732,8 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
+                    // Openings are only drawn on macOS.
+                    PrimitiveBatch::Opening(_) => {}
                 }
             }
             end_pass(pass, &mut queries);
