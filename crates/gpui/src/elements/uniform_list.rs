@@ -476,7 +476,8 @@ impl Element for UniformList {
                     let first_visible_element_ix =
                         ((scroll_top - padding.top.to_f64()) / item_height_f64).floor() as usize;
                     let last_visible_element_ix = ((scroll_top
-                        + padded_bounds.size.height.to_f64())
+                        + padded_bounds.size.height.to_f64()
+                        + padding.bottom.to_f64())
                         / item_height_f64)
                         .ceil() as usize;
 
@@ -716,6 +717,28 @@ impl InteractiveElement for UniformList {
 #[cfg(test)]
 mod test {
     use crate::TestAppContext;
+
+    #[gpui::test]
+    fn rows_in_the_bottom_padding_are_drawn(cx: &mut TestAppContext) {
+        use crate::{Context, Window, div, prelude::*, px, uniform_list};
+        use std::ops::Range;
+
+        struct Padded(Range<usize>);
+
+        impl Render for Padded {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let rows = cx.processor(|this, range: Range<usize>, _, _| {
+                    this.0 = range.clone();
+                    range.map(|_| div().h(px(20.))).collect()
+                });
+                uniform_list("entries", 50, rows).h(px(100.)).py(px(40.))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Padded(0..0));
+        // Rows at 40, 60 and 80 of 100, the last two in the padding.
+        assert_eq!(view.read_with(cx, |view, _| view.0.clone()), 0..3);
+    }
 
     #[gpui::test]
     fn test_scroll_strategy_nearest(cx: &mut TestAppContext) {
